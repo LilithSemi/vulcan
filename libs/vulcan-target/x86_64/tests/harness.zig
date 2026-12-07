@@ -216,6 +216,19 @@ pub fn expectRunFloatModule(io: std.Io, allocator: std.mem.Allocator, module: *c
     try std.testing.expectEqual(want, try runFloatModule(io, allocator, module, fargs, backend));
 }
 
+/// Like `runFloatModule`, but returns the full f32 result.
+pub fn runFloatModuleFull(io: std.Io, allocator: std.mem.Allocator, module: *const link.Module, fargs: []const f32, backend: Backend) !f32 {
+    if (backend.qemu_cmd == null) return error.SkipZigTest;
+    var linked = try link.compileModule(allocator, module);
+    defer linked.deinit(allocator);
+    const entry = linked.addressOf("main") orelse return error.UndefinedSymbol;
+    std.debug.assert(entry == 0);
+    const stub = try buildFloatStubFull(allocator, fargs);
+    defer allocator.free(stub);
+    const raw = try runProgramFull(io, allocator, stub, linked.code, backend, 4);
+    return @bitCast(@as(u32, @truncate(raw)));
+}
+
 /// Call `code` in-process (native x86-64 host only) with `args`, returning the callee's full i64.
 /// Shared by `runCode` (which truncates to the low byte) and `runCodeFull` (which keeps all 64 bits).
 fn callNative(code: []const u8, entry_off: usize, args: []const i64) !i64 {
@@ -330,10 +343,20 @@ pub fn runCodeFloat(io: std.Io, allocator: std.mem.Allocator, code: []const u8, 
 }
 
 /// Load each f32 argument's bits into xmm0,xmm1,.. (via a general register), appending onto
-/// `s`. Shared by `buildFloatStub` and `buildFloatStubFull`.
+/// `s`. The arguments after xmm7 go on the stack in 8-byte slots, with a pad slot that keeps
+/// rsp 16-byte aligned at the call. Shared by `buildFloatStub` and `buildFloatStubFull`.
 fn appendFloatArgs(allocator: std.mem.Allocator, s: *std.ArrayList(u8), fargs: []const f32) std.mem.Allocator.Error!void {
     const xmm_args = [_]encode.Xmm{ .xmm0, .xmm1, .xmm2, .xmm3, .xmm4, .xmm5, .xmm6, .xmm7 };
-    for (fargs, 0..) |fa, i| {
+    const in_regs = @min(fargs.len, xmm_args.len);
+    const stacked = fargs[in_regs..];
+    if (stacked.len % 2 == 1) try s.appendSlice(allocator, encode.pushReg(.rax).slice());
+    var k = stacked.len;
+    while (k > 0) {
+        k -= 1;
+        try s.appendSlice(allocator, encode.movImm(.rax, @bitCast(@as(u32, @bitCast(stacked[k]))), true).slice());
+        try s.appendSlice(allocator, encode.pushReg(.rax).slice());
+    }
+    for (fargs[0..in_regs], 0..) |fa, i| {
         try s.appendSlice(allocator, encode.movImm(.rax, @bitCast(@as(u32, @bitCast(fa))), true).slice());
         try s.appendSlice(allocator, encode.movdToXmm(xmm_args[i], .rax).slice());
     }
