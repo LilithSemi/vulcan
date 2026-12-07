@@ -175,3 +175,56 @@ test "a rodata global read via global_addr returns its value under qemu-x86_64" 
 
     try std.testing.expectEqual(@as(u8, 42), try harness.runModuleData(io, allocator, &module, &.{}, harness.qemu));
 }
+
+test "f32 stack args read back past the saved registers (qemu-x86_64)" {
+    // main takes 12 f32 params, so params 8 to 11 arrive on the stack. Two calls to helper keep
+    // the first result live across the second call, so the prologue pushes a callee-saved
+    // register and the stack args move up by that push. Each param is a different power of two,
+    // so a misread param changes the sum.
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const nparams = 12;
+
+    var helper = Function.init(allocator);
+    defer helper.deinit();
+    {
+        const t = try helper.types.intern(.{ .int = .{ .signedness = .signed, .bits = 64 } });
+        const b = try helper.appendBlock();
+        const v = try helper.appendInst(b, t, .{ .iconst = 5 });
+        helper.setTerminator(b, .{ .ret = ir.function.Ret.one(v) });
+    }
+
+    var main_f = Function.init(allocator);
+    defer main_f.deinit();
+    {
+        const ft = try main_f.types.intern(.{ .float = .f32 });
+        const it = try main_f.types.intern(.{ .int = .{ .signedness = .signed, .bits = 64 } });
+        const b = try main_f.appendBlock();
+        var p: [nparams]ir.function.Value = undefined;
+        for (&p) |*v| v.* = try main_f.appendBlockParam(b, ft);
+        const c0 = try main_f.appendCall(b, it, "helper", &.{});
+        const c1 = try main_f.appendCall(b, it, "helper", &.{});
+        const c = try main_f.appendInst(b, it, .{ .arith = .{ .op = .add, .lhs = c0, .rhs = c1 } });
+        var s = try main_f.appendInst(b, ft, .{ .convert = .{ .value = c } });
+        for (p) |v| s = try main_f.appendInst(b, ft, .{ .arith = .{ .op = .add, .lhs = s, .rhs = v } });
+        main_f.setTerminator(b, .{ .ret = ir.function.Ret.one(s) });
+    }
+
+    var module: link.Module = .{};
+    defer module.deinit(allocator);
+    try module.addFunction(allocator, "main", &main_f);
+    try module.addFunction(allocator, "helper", &helper);
+
+    var linked = try link.compileModule(allocator, &module);
+    defer linked.deinit(allocator);
+    const first = linked.code[0];
+    try std.testing.expect(first & 0xf8 == 0x50 or (first == 0x41 and linked.code[1] & 0xf8 == 0x50));
+
+    var args: [nparams]f32 = undefined;
+    var want: f32 = 10;
+    for (&args, 0..) |*a, i| {
+        a.* = @floatFromInt(@as(u32, 1) << @intCast(i));
+        want += a.*;
+    }
+    try std.testing.expectEqual(want, try harness.runFloatModuleFull(io, allocator, &module, &args, harness.qemu));
+}

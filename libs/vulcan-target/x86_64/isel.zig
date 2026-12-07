@@ -954,8 +954,9 @@ fn emitFromAllocation(allocator: std.mem.Allocator, ctx: *Ctx, func: *const Func
             // moves as vmovups, so no lanes are dropped.
             if (xmm_i >= xmm_arg_regs.len) {
                 // Fp stack arg. System V lays these out in 8-byte slots above the
-                // return address, so slot k is at [rsp + frame + 8 + k*8]. The
-                // code handles only a scalar float. A vector on the stack would
+                // return address and the saved GPRs, so slot k is at [rsp + frame +
+                // 8 + saved_count*8 + k*8], as in the gp arm below. The code
+                // handles only a scalar float. A vector on the stack would
                 // span several slots, which is rare and unsupported. It loads the
                 // arg (scalar movss) into the param's home, via the xmm scratch
                 // when the home is a spill slot.
@@ -963,7 +964,7 @@ fn emitFromAllocation(allocator: std.mem.Allocator, ctx: *Ctx, func: *const Func
                 // reads only its low 4 bytes and would truncate the double. So
                 // the code rejects it fail-closed until a movsd path exists.
                 if (isVector(func, p) or isWide(func, p) or isDouble(func, p)) return error.Unsupported;
-                const off: i32 = frame + 8 + @as(i32, @intCast(stack_arg)) * 8;
+                const off: i32 = frame + 8 + (@as(i32, @intCast(ctx.saved_count)) + @as(i32, @intCast(stack_arg))) * 8;
                 stack_arg += 1;
                 switch (ctx.loc(p)) {
                     .xmm => |x| try ctx.put(allocator, encode.movssLoad(x, off)),
@@ -991,12 +992,10 @@ fn emitFromAllocation(allocator: std.mem.Allocator, ctx: *Ctx, func: *const Func
                 // GPRs, so the return address sits at [rsp + frame +
                 // saved_count*8], and stack-arg slot k is at [rsp + frame + 8 +
                 // saved_count*8 + k*8]. This is the same formula `va_start` uses
-                // for `overflow_arg_area` (see `emitVaStart`). The fp stack-home
-                // arm above omits the `saved_count` term, but that arm is
-                // unreachable, since an fp arg past the 8 xmm registers fails
-                // closed at the call site. So only this gp arm ever homes an
-                // incoming stack arg. It loads the arg into its home register, or
-                // via a scratch register when the home is a spill slot.
+                // for `overflow_arg_area` (see `emitVaStart`). A vulcan call site
+                // cannot pass an fp stack arg, but a host caller can, so the fp
+                // arm above uses this formula too. It loads the arg into its home
+                // register, or via a scratch register when the home is a spill slot.
                 const off: i32 = frame + 8 + (@as(i32, @intCast(ctx.saved_count)) + @as(i32, @intCast(stack_arg))) * 8;
                 stack_arg += 1;
                 switch (ctx.loc(p)) {
