@@ -12,6 +12,10 @@
             .url = "git+https://git.lilithsemi.com/LilithSemi/nvidia.zig#c8cb9f94fd8a3ce2b1added981bc1aff33be4f64",
             .hash = "nvidia-0.1.0-nX_09_EODACTjQ0rgOrWL9kkUs2WJhusYQOo4DaJc-N7",
         },
+        .asahi = .{
+            .url = "git+https://git.lilithsemi.com/LilithSemi/asahi.zig#54872fd99187b2febc32ae9f93ee78b6ea972ca8",
+            .hash = "asahi-0.1.0-pewgrkU9BQDAWLlCdh3xp616UHNuyq5b7u6ykk66YGCo",
+        },
     },
     .paths = .{
         "build.zig",

@@ -910,9 +910,26 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(glacier_spirv).step);
     b.step("test-glacier-spirv", "Run Glacier SPIR-V tests").dependOn(&b.addRunArtifact(glacier_spirv).step);
 
-    // The Apple AGX graphics compiler: a GLSL and SPIR-V to AGX machine code path. The tests
-    // compile on the CPU and compare against recorded byte streams, so no GPU is opened.
-    const apple_tests = b.addTest(.{ .filters = if (b.option([]const u8, "apple-test-filter", "Apple AGX test name filter")) |filter| &.{filter} else &.{}, .root_module = b.createModule(.{
+    // The Apple AGX graphics compiler: a GLSL and SPIR-V to AGX machine code path. The
+    // compile tests check the generated code on the CPU. The execute test draws with the
+    // compiled shaders on a real AGX GPU through asahi.zig and skips when none answers.
+    // asahi.zig needs Linux ioctls, so it stays test only like nvidia.zig.
+    const asahi_dep = b.dependency("asahi", .{ .target = target, .optimize = optimize });
+    const apple_execute = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("libs/vulcan-target/apple/tests/execute.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "vulcan-glsl", .module = vulcan_glsl },
+            .{ .name = "vulcan-target", .module = vulcan_target },
+            .{ .name = "asahi", .module = asahi_dep.module("asahi") },
+        },
+    }) });
+    const run_apple_execute = b.addRunArtifact(apple_execute);
+    test_step.dependOn(&run_apple_execute.step);
+    b.step("test-apple-execute", "Run Apple AGX hardware execution tests").dependOn(&run_apple_execute.step);
+
+    const apple_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("libs/vulcan-target/apple/tests/compile.zig"),
         .target = target,
         .optimize = optimize,
@@ -937,9 +954,6 @@ pub fn build(b: *std.Build) void {
         },
     }) });
     test_step.dependOn(&b.addRunArtifact(apple_unit).step);
-    const apple_step = b.step("test-apple", "Run Apple AGX compiler tests");
-    apple_step.dependOn(&b.addRunArtifact(apple_tests).step);
-    apple_step.dependOn(&b.addRunArtifact(apple_unit).step);
 
     // Scalar-expanded matmul over deliberately odd global pointers. The expansion is test-owned:
     // NVIDIA production codegen receives the ordinary scalar IR, then real hardware proves its
