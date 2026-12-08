@@ -45,6 +45,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "vulcan-ir", .module = vulcan_ir },
             .{ .name = "vulcan-gpu", .module = vulcan_gpu },
+            .{ .name = "vulcan-opt", .module = vulcan_opt },
         },
     });
 
@@ -978,6 +979,7 @@ fn addBenchVcc(b: *std.Build, target: std.Build.ResolvedTarget) *std.Build.Step.
         .imports = &.{
             .{ .name = "vulcan-ir", .module = bench_ir },
             .{ .name = "vulcan-gpu", .module = bench_gpu },
+            .{ .name = "vulcan-opt", .module = bench_opt },
         },
     });
     const bench_link = b.addModule("vulcan-bench-link", .{
@@ -1049,6 +1051,7 @@ fn addCudaBench(b: *std.Build, target: std.Build.ResolvedTarget) *std.Build.Step
         .imports = &.{
             .{ .name = "vulcan-ir", .module = bench_ir },
             .{ .name = "vulcan-gpu", .module = bench_gpu },
+            .{ .name = "vulcan-opt", .module = bench_opt },
         },
     });
     const bench_link = b.addModule("vulcan-cuda-bench-link", .{
