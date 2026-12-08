@@ -3643,10 +3643,11 @@ const TexLowering = struct {
                     break :blk (lc == null) or (lc.? > -1.0e29);
                 };
                 // Allocate the 4-register RGBA result block above the
-                // watermark. TEX does not require an even base, but this
-                // keeps it tidy. One block per sampler call.
-                const base: u8 = @intCast(@as(u32, max_reg.*) + 1);
-                if (@as(u32, base) + 3 >= encode.RZ) return error.Unsupported;
+                // watermark, quad aligned. An odd base faults the SM with Xid 13,
+                // "Misaligned Register". One block per sampler call.
+                const base32 = std.mem.alignForward(u32, @as(u32, max_reg.*) + 1, 4);
+                if (base32 + 3 >= encode.RZ) return error.Unsupported;
+                const base: u8 = @intCast(base32);
                 max_reg.* = base + 3;
                 // A dedicated, reserved coordinate group for this TEX, never
                 // the fixed R0/R1, which the allocator may have given to
@@ -3684,7 +3685,7 @@ const TexLowering = struct {
                 // 2-register Lod operand: coord must be even so coord+2 is
                 // even. An odd base faults with Xid 13, "Misaligned
                 // Register".
-                if (is_explicit_2d) coord = std.mem.alignForward(u8, coord, 2);
+                if (!is_3d_sample and !is_fetch3) coord = std.mem.alignForward(u8, coord, 2);
                 if (@as(u32, coord) + ncoord - 1 >= encode.RZ) return error.Unsupported;
                 max_reg.* = coord + ncoord - 1;
                 const dim = if (is_vec3) samplerVec3Dim(func, c.target) else if (is_fetch3) fetch3Dim(func, c.target) else encode.TexDim.dim_2d;
