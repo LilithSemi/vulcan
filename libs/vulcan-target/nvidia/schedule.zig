@@ -1412,20 +1412,21 @@ fn isControlFlow(opcode: u32) bool {
 
 /// The latency of a COUPLED producer, in cycles, for the stall model.
 ///
-/// THE VALUES ARE CALIBRATED AGAINST PTXAS OUTPUT, NOT DERIVED FROM A MANUAL. The FMA
-/// FADD and FFMA use ptxas's dependent chains on sm_120: a back-to-back pair carries
-/// stall 4 and a four-accumulator chain carries stall 1, and both give a latency of 5.
-/// FMUL is one cycle longer on the RTX 5070. A back-to-back pair with stall 4 returned
-/// a stale first product under occupancy, while stall 5 made the exhaustive NVFP4 chain
-/// exact. Keep that measured distinction: folding FMUL back into the FMA class silently
-/// corrupts two ordered scale multiplications. The ALU anchor is the integer half of the
+/// THE VALUES ARE CALIBRATED AGAINST PTXAS OUTPUT AND HARDWARE RUNS, NOT DERIVED FROM A
+/// MANUAL. ptxas's dependent FFMA chains on sm_120 carry stall 4 back to back, which gives a
+/// latency of 5. That was one cycle short for the streams this backend emits: a clamp that
+/// read an FADD result on the next instruction took a stale value on some warps and drew
+/// scattered black pixels, and stall 5 made the result exact. FADD and FFMA therefore take
+/// the same latency as FMUL. On the RTX 5070 an FMUL pair with stall 4 also returned a stale
+/// first product under occupancy, and stall 5 made the exhaustive NVFP4 chain exact.
+/// The ALU anchor is the integer half of the
 /// same ptxas streams: an IMAD whose result a LEA reads one instruction later carries
 /// stall 5, and ptxas k2n's IMAD.WIDE whose store reads it two instructions later carries
 /// stall 4, and both give a latency of 6. A first version of this model took 4 for the ALU
 /// class, and every hardware test with an integer address chain came back reading a stale
 /// register, which the RTX 5070 confirmed directly.
 const coupled_fmul_latency: u32 = 6;
-const coupled_fma_latency: u32 = 5;
+const coupled_fma_latency: u32 = 6;
 const coupled_alu_latency: u32 = 6;
 
 fn coupledLatency(opcode: u32) u32 {
@@ -3781,12 +3782,12 @@ test "a lone reader and a memory op carry no reuse bits" {
     try std.testing.expectEqual(@as(u32, 0), getField(insts[3], 122, 4)); // the last
 }
 
-test "a four-accumulator FFMA chain stalls one cycle, as ptxas's does" {
-    // THE CALIBRATION TEST for the stall model. ptxas k2n's loop is sixteen FFMA over
-    // four independent accumulators, each result read four instructions later, and
-    // every FFMA carries stall 1. The producer carries the delay, so the first round,
-    // whose results the second round reads four instructions later, stalls one cycle
-    // each, and the last round, whose results nothing reads, stalls nothing.
+test "a four-accumulator FFMA chain stalls for the FMA latency minus four slots" {
+    // Sixteen FFMA over four independent accumulators, each result read four
+    // instructions later. ptxas gives every FFMA of this shape stall 1, which is a
+    // latency of 5. The measured latency is 6, so the producer carries two cycles. The
+    // first round, whose results the second round reads four instructions later, stalls
+    // for that, and the last round, whose results nothing reads, stalls nothing.
     const five_hundredths: u32 = @bitCast(@as(f32, 0.05));
     var insts: [13]Inst = undefined;
     inline for (0..12) |i| {
@@ -3797,7 +3798,7 @@ test "a four-accumulator FFMA chain stalls one cycle, as ptxas's does" {
     scheduleBlocks(&insts, &.{0});
 
     for (insts[0..8]) |f| {
-        try std.testing.expectEqual(@as(u32, 1), getField(f, 105, 4)); // the ptxas value
+        try std.testing.expectEqual(coupled_fma_latency - 4, getField(f, 105, 4));
     }
     for (insts[8..12]) |f| {
         try std.testing.expectEqual(@as(u32, 1), getField(f, 105, 4)); // nothing reads these: the floor covers
@@ -3810,6 +3811,26 @@ test "a four-accumulator FFMA chain stalls one cycle, as ptxas's does" {
         try std.testing.expectEqual(@as(u32, 0x2), getField(f, 122, 4));
     }
     try std.testing.expectEqual(@as(u32, 0), getField(insts[11], 122, 4));
+}
+
+test "an FADD or FFMA result read by the next instruction gets stall 5" {
+    // A clamp reads its FADD result on the next instruction. A stall of 4 left some warps
+    // reading the stale value on an RTX 5070, so the latency of both ops is 6.
+    var add = [_]Inst{
+        encode.fadd(4, 5, 6, .{}),
+        encode.fsetp(0, 4, 7, .lt, .{}),
+        encode.exit(.{}),
+    };
+    scheduleBlocks(&add, &.{0});
+    try std.testing.expectEqual(@as(u32, 5), getField(add[0], 105, 4));
+
+    var fma = [_]Inst{
+        encode.ffma(4, 5, 6, 7, .{}),
+        encode.fsetp(0, 4, 8, .lt, .{}),
+        encode.exit(.{}),
+    };
+    scheduleBlocks(&fma, &.{0});
+    try std.testing.expectEqual(@as(u32, 5), getField(fma[0], 105, 4));
 }
 
 test "a tight dependent pair stalls more than an independent pair" {
