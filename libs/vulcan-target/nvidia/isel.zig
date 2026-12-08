@@ -672,6 +672,7 @@ fn compileShaderOwned(allocator: std.mem.Allocator, func: *Function, stage: Stag
     var disp = DispFold{};
     defer disp.deinit(allocator);
     try foldAddressDisplacements(allocator, func, &disp);
+    try sinkUniformLoads(allocator, func, stage);
 
     // Decide which `a * b + c` pairs become ONE fused instruction. This runs before
     // `assignLocs`, because the allocator has to keep the multiply's operands live as far
@@ -4970,77 +4971,267 @@ fn markUse(last_use: []u32, v: Value, pos: u32) void {
     if (pos > last_use[@backingInt(v)]) last_use[@backingInt(v)] = pos;
 }
 
+const UseMarker = struct {
+    last_use: []u32,
+    pos: u32,
+
+    fn use(self: UseMarker, v: Value) void {
+        markUse(self.last_use, v, self.pos);
+    }
+};
+
 fn forEachUse(func: *const Function, inst: ir.function.Inst, last_use: []u32, pos: u32) void {
+    visitUses(func, inst, UseMarker{ .last_use = last_use, .pos = pos });
+}
+
+fn forEachTermUse(func: *const Function, term: Terminator, last_use: []u32, pos: u32) void {
+    visitTermUses(func, term, UseMarker{ .last_use = last_use, .pos = pos });
+}
+
+/// Records which values a block reads that another block defines.
+const OtherBlockUses = struct {
+    def_block: []const u32,
+    cur: u32 = 0,
+    used: []bool,
+
+    fn use(self: *OtherBlockUses, v: Value) void {
+        if (self.def_block[@backingInt(v)] != self.cur) self.used[@backingInt(v)] = true;
+    }
+};
+
+/// Emits a deferred instruction, and the deferred instructions it reads, at its first reader.
+const PendingReads = struct {
+    func: *const Function,
+    pending: []const ?ir.function.Inst,
+    emitted: []bool,
+    out: *std.ArrayList(ir.function.Inst),
+    allocator: std.mem.Allocator,
+    failed: bool = false,
+
+    fn use(self: *PendingReads, v: Value) void {
+        const idx = @backingInt(v);
+        const inst = self.pending[idx] orelse return;
+        if (self.emitted[idx]) return;
+        self.emitted[idx] = true;
+        visitUses(self.func, inst, self);
+        self.out.append(self.allocator, inst) catch {
+            self.failed = true;
+        };
+    }
+};
+
+/// The pointer a chain of adds starts from.
+fn pointerRoot(func: *const Function, v: Value) Value {
+    var cur = v;
+    while (func.definingInst(cur)) |inst| switch (func.opcode(inst)) {
+        .arith => |a| {
+            if (a.op != .add) return cur;
+            cur = a.lhs;
+        },
+        else => return cur,
+    };
+    return cur;
+}
+
+/// Whether `v` is an entry parameter that points at a uniform block.
+fn isUniformPointer(func: *const Function, v: Value) bool {
+    const entry: Block = @fromBackingInt(@intCast(0));
+    for (func.blockParams(entry)) |p| {
+        if (p != v) continue;
+        if (func.types.type_kind(func.valueType(p)) != .ptr) return false;
+        const keys = [_][]const u8{ "grad_buf", "sampler_fn", "math_fn", "sampler_desc", "attr" };
+        for (keys) |key| if (hasGpuKey(func, p, key)) return false;
+        return true;
+    }
+    return false;
+}
+
+/// The constant offset of `inst` when it adds a constant to a uniform block pointer.
+fn uniformPointerAdd(func: *const Function, inst: ir.function.Inst) ?Value {
+    const a = switch (func.opcode(inst)) {
+        .arith => |a| a,
+        else => return null,
+    };
+    if (a.op != .add or !isUniformPointer(func, pointerRoot(func, a.lhs))) return null;
+    const offset = func.definingInst(a.rhs) orelse return null;
+    if (func.opcode(offset) != .iconst) return null;
+    return a.rhs;
+}
+
+/// Whether `inst` can wait in its block until its first reader: a load from a uniform block
+/// that nothing writes, the constant offset it adds to the block pointer, and that constant.
+fn canDefer(func: *const Function, inst: ir.function.Inst, other_block: []const bool, written: []const bool, offset_const: []const bool) bool {
+    const result = func.instResult(inst) orelse return false;
+    if (other_block[@backingInt(result)]) return false;
+    return switch (func.opcode(inst)) {
+        .iconst => offset_const[@backingInt(result)],
+        .arith => uniformPointerAdd(func, inst) != null,
+        .load => |ld| blk: {
+            const root = pointerRoot(func, ld.ptr);
+            break :blk !written[@backingInt(root)] and isUniformPointer(func, root);
+        },
+        else => false,
+    };
+}
+
+/// Move each load of a uniform block to the instruction that first reads it, together with the
+/// address arithmetic that only feeds it. The front end loads every uniform float at the top of
+/// the entry block, so without this each one holds a register from the first instruction to its
+/// last use. Only a fragment shader moves, and only values that stay inside their block. A load
+/// can move later in its block because nothing in a graphics stage writes a uniform block.
+fn sinkUniformLoads(allocator: std.mem.Allocator, func: *Function, stage: Stage) Error!void {
+    if (stage != .fragment) return;
+    const nval = func.valueCount();
+    const nblocks = func.blockCount();
+    if (nval == 0 or nblocks == 0) return;
+
+    const def_block = try allocator.alloc(u32, nval);
+    defer allocator.free(def_block);
+    @memset(def_block, std.math.maxInt(u32));
+    const written = try allocator.alloc(bool, nval);
+    defer allocator.free(written);
+    @memset(written, false);
+    for (0..nblocks) |bi| {
+        const block: Block = @fromBackingInt(@intCast(bi));
+        for (func.blockParams(block)) |p| def_block[@backingInt(p)] = @intCast(bi);
+        for (func.blockInsts(block)) |inst| {
+            if (func.instResult(inst)) |r| def_block[@backingInt(r)] = @intCast(bi);
+            switch (func.opcode(inst)) {
+                .store => |st| written[@backingInt(pointerRoot(func, st.ptr))] = true,
+                .atomic_rmw => |a| written[@backingInt(pointerRoot(func, a.ptr))] = true,
+                else => {},
+            }
+        }
+    }
+
+    const other_block = try allocator.alloc(bool, nval);
+    defer allocator.free(other_block);
+    @memset(other_block, false);
+    var scan = OtherBlockUses{ .def_block = def_block, .used = other_block };
+    for (0..nblocks) |bi| {
+        const block: Block = @fromBackingInt(@intCast(bi));
+        scan.cur = @intCast(bi);
+        for (func.blockInsts(block)) |inst| visitUses(func, inst, &scan);
+        if (func.terminator(block)) |term| visitTermUses(func, term, &scan);
+    }
+
+    // The constant offsets that only feed a uniform pointer add move with the add.
+    const offset_const = try allocator.alloc(bool, nval);
+    defer allocator.free(offset_const);
+    @memset(offset_const, false);
+    for (0..nblocks) |bi| {
+        for (func.blockInsts(@fromBackingInt(@intCast(bi)))) |inst| {
+            if (uniformPointerAdd(func, inst)) |offset| offset_const[@backingInt(offset)] = true;
+        }
+    }
+
+    const pending = try allocator.alloc(?ir.function.Inst, nval);
+    defer allocator.free(pending);
+    const emitted = try allocator.alloc(bool, nval);
+    defer allocator.free(emitted);
+    var order: std.ArrayList(ir.function.Inst) = .empty;
+    defer order.deinit(allocator);
+
+    for (0..nblocks) |bi| {
+        const block: Block = @fromBackingInt(@intCast(bi));
+        const insts = func.blockInsts(block);
+        @memset(pending, null);
+        @memset(emitted, false);
+        order.clearRetainingCapacity();
+        var moved: usize = 0;
+        var reads = PendingReads{ .func = func, .pending = pending, .emitted = emitted, .out = &order, .allocator = allocator };
+        for (insts) |inst| {
+            if (canDefer(func, inst, other_block, written, offset_const)) {
+                pending[@backingInt(func.instResult(inst).?)] = inst;
+                if (func.opcode(inst) == .load) moved += 1;
+                continue;
+            }
+            visitUses(func, inst, &reads);
+            try order.append(allocator, inst);
+        }
+        if (moved == 0) continue;
+        if (func.terminator(block)) |term| visitTermUses(func, term, &reads);
+        if (reads.failed) return error.OutOfMemory;
+        // An instruction nobody reads stays in the block, at the end.
+        for (insts) |inst| {
+            const result = func.instResult(inst) orelse continue;
+            if (pending[@backingInt(result)] != null and !emitted[@backingInt(result)]) try order.append(allocator, inst);
+        }
+        try func.setBlockInsts(block, order.items);
+    }
+}
+
+fn visitUses(func: *const Function, inst: ir.function.Inst, visitor: anytype) void {
     switch (func.opcode(inst)) {
         .atomic_rmw => |a| {
-            markUse(last_use, a.ptr, pos);
-            markUse(last_use, a.value, pos);
-            if (a.compare) |c| markUse(last_use, c, pos);
+            visitor.use(a.ptr);
+            visitor.use(a.value);
+            if (a.compare) |c| visitor.use(c);
         },
         // A barrier reads no Value operand.
         .iconst, .fconst, .fconst128, .alloca, .global_addr, .barrier => {},
         .arith => |a| {
-            markUse(last_use, a.lhs, pos);
-            markUse(last_use, a.rhs, pos);
+            visitor.use(a.lhs);
+            visitor.use(a.rhs);
         },
-        .arith_imm => |a| markUse(last_use, a.lhs, pos),
+        .arith_imm => |a| visitor.use(a.lhs),
         .icmp => |c| {
-            markUse(last_use, c.lhs, pos);
-            markUse(last_use, c.rhs, pos);
+            visitor.use(c.lhs);
+            visitor.use(c.rhs);
         },
         .select => |s| {
-            markUse(last_use, s.cond, pos);
-            markUse(last_use, s.then, pos);
-            markUse(last_use, s.@"else", pos);
+            visitor.use(s.cond);
+            visitor.use(s.then);
+            visitor.use(s.@"else");
         },
-        .extract => |e| markUse(last_use, e.aggregate, pos),
-        .convert => |cv| markUse(last_use, cv.value, pos),
-        .decode_low_float, .encode_low_float => |cv| markUse(last_use, cv.value, pos),
+        .extract => |e| visitor.use(e.aggregate),
+        .convert => |cv| visitor.use(cv.value),
+        .decode_low_float, .encode_low_float => |cv| visitor.use(cv.value),
         .dequantize_nvfp4, .quantize_nvfp4 => |cv| {
-            markUse(last_use, cv.value, pos);
-            markUse(last_use, cv.block_scale, pos);
-            markUse(last_use, cv.global_scale, pos);
+            visitor.use(cv.value);
+            visitor.use(cv.block_scale);
+            visitor.use(cv.global_scale);
         },
-        .unary => |u| markUse(last_use, u.value, pos),
-        .load => |ld| markUse(last_use, ld.ptr, pos),
+        .unary => |u| visitor.use(u.value),
+        .load => |ld| visitor.use(ld.ptr),
         .store => |st| {
-            markUse(last_use, st.value, pos);
-            markUse(last_use, st.ptr, pos);
+            visitor.use(st.value);
+            visitor.use(st.ptr);
         },
         .prefetch => {}, // dropped at emission, no register read here
-        .va_start => |vs| markUse(last_use, vs.list, pos),
-        .va_arg => |va| markUse(last_use, va.list, pos),
-        .va_end => |ve| markUse(last_use, ve.list, pos),
+        .va_start => |vs| visitor.use(vs.list),
+        .va_arg => |va| visitor.use(va.list),
+        .va_end => |ve| visitor.use(ve.list),
         .dot => |d| {
-            markUse(last_use, d.acc, pos);
-            markUse(last_use, d.a, pos);
-            markUse(last_use, d.b, pos);
+            visitor.use(d.acc);
+            visitor.use(d.a);
+            visitor.use(d.b);
         },
-        .reduce => |red| markUse(last_use, red.vector, pos),
-        .splat => |sp| markUse(last_use, sp.scalar, pos),
+        .reduce => |red| visitor.use(red.vector),
+        .splat => |sp| visitor.use(sp.scalar),
         .matmul => |mmv| {
-            markUse(last_use, mmv.a, pos);
-            markUse(last_use, mmv.b, pos);
-            markUse(last_use, mmv.c, pos);
+            visitor.use(mmv.a);
+            visitor.use(mmv.b);
+            visitor.use(mmv.c);
         },
-        .struct_new => |sn| for (func.valueList(sn.fields)) |f| markUse(last_use, f, pos),
-        .call => |c| for (func.valueList(c.args)) |a| markUse(last_use, a, pos),
+        .struct_new => |sn| for (func.valueList(sn.fields)) |f| visitor.use(f),
+        .call => |c| for (func.valueList(c.args)) |a| visitor.use(a),
         .call_indirect => |c| {
-            markUse(last_use, c.target, pos);
-            for (func.valueList(c.args)) |a| markUse(last_use, a, pos);
+            visitor.use(c.target);
+            for (func.valueList(c.args)) |a| visitor.use(a);
         },
         .@"if" => |cf| {
-            markUse(last_use, cf.cond, pos);
-            for (func.blockArgs(cf.then)) |a| markUse(last_use, a, pos);
-            for (func.blockArgs(cf.@"else")) |a| markUse(last_use, a, pos);
+            visitor.use(cf.cond);
+            for (func.blockArgs(cf.then)) |a| visitor.use(a);
+            for (func.blockArgs(cf.@"else")) |a| visitor.use(a);
         },
     }
 }
 
-fn forEachTermUse(func: *const Function, term: Terminator, last_use: []u32, pos: u32) void {
+fn visitTermUses(func: *const Function, term: Terminator, visitor: anytype) void {
     switch (term) {
-        .ret => |r| for (r.slice()) |vv| markUse(last_use, vv, pos),
-        .jump => |j| for (func.blockArgs(j)) |a| markUse(last_use, a, pos),
+        .ret => |r| for (r.slice()) |vv| visitor.use(vv),
+        .jump => |j| for (func.blockArgs(j)) |a| visitor.use(a),
     }
 }
 
@@ -9658,4 +9849,61 @@ test "a graphics divide reciprocates into the scratch its stage owns" {
         }
         try testing.expect(mufus >= 1); // at least the reciprocal
     }
+}
+
+test "graphics: uniform loads move to their first use, so a long sum holds few registers" {
+    const allocator = testing.allocator;
+    var func = Function.init(allocator);
+    defer func.deinit();
+    const f32_t = try func.types.intern(.{ .float = .f32 });
+    const i32_t = try func.types.intern(.{ .int = .{ .signedness = .signed, .bits = 32 } });
+    const ptr_t = try func.types.ptrGlobal();
+    const b = try func.appendBlock();
+    const ubo = try func.appendBlockParam(b, ptr_t);
+
+    // The front end loads every uniform float at the top, then the shader sums them. With
+    // every load live to its use the sum needs a register per load.
+    const count = 64;
+    var loaded: [count]Value = undefined;
+    for (0..count) |i| {
+        const offset = try func.appendInst(b, i32_t, .{ .iconst = @intCast(i * 4) });
+        const ptr = try func.appendInst(b, ptr_t, .{ .arith = .{ .op = .add, .lhs = ubo, .rhs = offset } });
+        loaded[i] = try func.appendInst(b, f32_t, .{ .load = .{ .ptr = ptr } });
+    }
+    var sum = loaded[0];
+    for (loaded[1..]) |v| sum = try func.appendInst(b, f32_t, .{ .arith = .{ .op = .add, .lhs = sum, .rhs = v } });
+    const slot = try func.appendInst(b, i32_t, .{ .iconst = 0 });
+    try func.addAttr(.{ .value = slot }, .{ .custom = .{ .namespace = "vulcan.gpu", .key = "color_out", .value = .{ .int = 0 } } });
+    try func.appendStore(b, sum, slot);
+    func.setTerminator(b, .{ .ret = ir.function.Ret.none() });
+
+    var kernel = try compileShader(allocator, &func, .fragment, nvidia_abi);
+    defer kernel.deinit(allocator);
+    // 80 without the move. 48 is the least any fragment shader declares.
+    try testing.expect(kernel.reg_count <= 48);
+}
+
+test "graphics: a load whose uniform block is written keeps its place" {
+    const allocator = testing.allocator;
+    var func = Function.init(allocator);
+    defer func.deinit();
+    const f32_t = try func.types.intern(.{ .float = .f32 });
+    const i32_t = try func.types.intern(.{ .int = .{ .signedness = .signed, .bits = 32 } });
+    const ptr_t = try func.types.ptrGlobal();
+    const b = try func.appendBlock();
+    const ubo = try func.appendBlockParam(b, ptr_t);
+
+    const first = try func.appendInst(b, f32_t, .{ .load = .{ .ptr = ubo } });
+    try func.appendStore(b, first, ubo);
+    const second = try func.appendInst(b, f32_t, .{ .load = .{ .ptr = ubo } });
+    const slot = try func.appendInst(b, i32_t, .{ .iconst = 0 });
+    try func.addAttr(.{ .value = slot }, .{ .custom = .{ .namespace = "vulcan.gpu", .key = "color_out", .value = .{ .int = 0 } } });
+    try func.appendStore(b, second, slot);
+    func.setTerminator(b, .{ .ret = ir.function.Ret.none() });
+
+    try sinkUniformLoads(allocator, &func, .fragment);
+    const insts = func.blockInsts(b);
+    try testing.expect(func.opcode(insts[0]) == .load);
+    try testing.expect(func.opcode(insts[1]) == .store);
+    try testing.expect(func.opcode(insts[2]) == .load);
 }
