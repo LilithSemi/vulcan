@@ -515,6 +515,11 @@ pub const Options = struct {
     /// unbound image reads the fallback pointer and a size query answers zero. A host that keeps
     /// the shorter stride under this option reads the wrong descriptor above the first level.
     nullable_image_descriptors: bool = false,
+    /// Derive an implicit sample's mip level in the shader from the image width and height in
+    /// the descriptor. A host sampler that receives the descriptor as a pointer wants this. A
+    /// target that samples through a hardware handle selects the level itself and must not read
+    /// the descriptor, so it turns this off and the sample carries the implicit-level sentinel.
+    descriptor_lod: bool = true,
 };
 
 /// Lower the first function of the SPIR-V module in `words` to a fresh Vulcan IR
@@ -4145,7 +4150,7 @@ fn lowerImageSample(func: *Function, module: *Module, block: Block, inst: binary
                 if (module.value_of[try checkId(inst.operands[5], bound)]) |lv| break :blk lv;
             }
         }
-        if (!is_vec3 and module.attr_slot_of.get(u) != null and module.attr_slot_of.get(v) != null) {
+        if (module.opts.descriptor_lod and !is_vec3 and module.attr_slot_of.get(u) != null and module.attr_slot_of.get(v) != null) {
             break :blk try implicitImageLod(module.allocator, func, module, block, desc_ptr, u, v);
         }
         break :blk try func.appendInst(block, f32_t, .{ .fconst = if (is_vec3) 0 else implicit_lod_sentinel });
