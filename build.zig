@@ -854,7 +854,7 @@ pub fn build(b: *std.Build) void {
     // The same image, lowered from Vulcan IR instead of hand-assembled. A compiler picks other
     // registers and another instruction order, so the two word streams differ by design. Both run
     // on a warp model and the FRAMES are diffed, which is the statement that matters.
-    const glacier_lower = b.addTest(.{ .filters = if (b.option([]const u8, "glacier-test-filter", "Glacier lowering test name filter")) |filter| &.{filter} else &.{}, .root_module = b.createModule(.{
+    const glacier_lower = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("libs/vulcan-target/glacier/tests/lower.zig"),
         .target = target,
         .optimize = optimize,
@@ -895,7 +895,7 @@ pub fn build(b: *std.Build) void {
     }) });
     test_step.dependOn(&b.addRunArtifact(geyser_lift).step);
 
-    const glacier_spirv = b.addTest(.{ .filters = if (b.option([]const u8, "glacier-spirv-test-filter", "Glacier SPIR-V test name filter")) |filter| &.{filter} else &.{}, .root_module = b.createModule(.{
+    const glacier_spirv = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("libs/vulcan-target/glacier/tests/spirv.zig"),
         .target = target,
         .optimize = optimize,
