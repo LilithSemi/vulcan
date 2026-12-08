@@ -910,6 +910,37 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(glacier_spirv).step);
     b.step("test-glacier-spirv", "Run Glacier SPIR-V tests").dependOn(&b.addRunArtifact(glacier_spirv).step);
 
+    // The Apple AGX graphics compiler: a GLSL and SPIR-V to AGX machine code path. The tests
+    // compile on the CPU and compare against recorded byte streams, so no GPU is opened.
+    const apple_tests = b.addTest(.{ .filters = if (b.option([]const u8, "apple-test-filter", "Apple AGX test name filter")) |filter| &.{filter} else &.{}, .root_module = b.createModule(.{
+        .root_source_file = b.path("libs/vulcan-target/apple/tests/compile.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "vulcan-ir", .module = vulcan_ir },
+            .{ .name = "vulcan-gpu", .module = vulcan_gpu },
+            .{ .name = "vulcan-spirv", .module = vulcan_spirv },
+            .{ .name = "vulcan-glsl", .module = vulcan_glsl },
+            .{ .name = "vulcan-target", .module = vulcan_target },
+        },
+    }) });
+    test_step.dependOn(&b.addRunArtifact(apple_tests).step);
+    const apple_unit = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("libs/vulcan-target/apple.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "vulcan-ir", .module = vulcan_ir },
+            .{ .name = "vulcan-gpu", .module = vulcan_gpu },
+            .{ .name = "vulcan-spirv", .module = vulcan_spirv },
+            .{ .name = "vulcan-opt", .module = vulcan_opt },
+        },
+    }) });
+    test_step.dependOn(&b.addRunArtifact(apple_unit).step);
+    const apple_step = b.step("test-apple", "Run Apple AGX compiler tests");
+    apple_step.dependOn(&b.addRunArtifact(apple_tests).step);
+    apple_step.dependOn(&b.addRunArtifact(apple_unit).step);
+
     // Scalar-expanded matmul over deliberately odd global pointers. The expansion is test-owned:
     // NVIDIA production codegen receives the ordinary scalar IR, then real hardware proves its
     // bytewise memory lowering preserves the exact footprint and fp32 bits.
