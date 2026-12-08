@@ -28,6 +28,7 @@ const ir = @import("vulcan-ir");
 const gpu = @import("vulcan-gpu");
 const binary = @import("binary.zig");
 const op = @import("opcodes.zig");
+const opt = @import("vulcan-opt");
 
 const Function = ir.function.Function;
 const Value = ir.function.Value;
@@ -1682,6 +1683,14 @@ fn lowerFunction(allocator: std.mem.Allocator, func: *Function, module: *Module,
         try lowerTerminator(allocator, func, module, value_of, blocks.items, bi, insts, inst);
     }
     _ = ret_type_id;
+
+    // A vector local is one stack slot per component. Consumers that read the lowered IR
+    // directly need those slots as SSA values.
+    if (std.mem.indexOfScalar(bool, local_is_vec, true) != null) {
+        var analyses: opt.pass.Analyses = .{ .allocator = allocator, .func = func };
+        defer analyses.deinit();
+        _ = try opt.mem2reg.run(allocator, func, &analyses);
+    }
 }
 
 /// Synthesize entry-block parameters for a graphics shader's Input variables. Each Input
