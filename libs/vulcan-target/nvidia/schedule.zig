@@ -104,7 +104,7 @@ fn isVariableLatency(opcode: u32) bool {
         // number of cycles after issue exactly as an LDG result does. Without a scoreboard
         // here a consumer reads the destination register STALE, which on a staged shared
         // tile means each thread reads whatever the register held before the tile load.
-        opcode == 0x984 or opcode == 0xb1d or
+        opcode == 0x984 or opcode == encode.LDL_OPCODE or opcode == 0xb1d or
         // The atomics that GIVE BACK the old value: ATOMG (0x9a8), ATOMS (0x98c) and the
         // two compare-and-swap forms (0x3a9 global, 0x38d shared). NAK
         // sm120_instr_latencies classes `Op::Atom(_) => DecoupledAgu`, the same class as a
@@ -162,7 +162,7 @@ fn writesDst(opcode: u32) bool {
         // makes the store or the barrier wait on that scoreboard and CLEARS its tag, so
         // the instruction that really consumes R0 never waits and reads it stale. STG is
         // excluded just above for this same reason.
-        0x988, 0xb1d => false,
+        0x988, encode.STL_OPCODE, 0xb1d => false,
         // Convergence barriers operate on the Bar register file, not GPRs: BCLEAR
         // (0x355), BSSY (0x945), BSYNC (0x941). Their bits 16..23 encode a barrier
         // register (or RZ), NOT a GPR dst - excluding them keeps the GPR scoreboard
@@ -322,9 +322,9 @@ fn readsSrc(opcode: u32, form: u32, pos: usize) bool {
         // LDG and LDS: the address at 24, nothing else. A LOAD keeps its uniform base at
         // bits 32..39, which holds URZ, and LDG keeps its guard predicate at bits 64..67,
         // which holds a zero that means PT. Neither field is a GPR source.
-        0x981, 0x984 => pos == 24,
+        0x981, 0x984, encode.LDL_OPCODE => pos == 24,
         // STG, STS and RED: the address at 24 and the data at 32.
-        0x986, 0x988, encode.RED_OPCODE => pos == 24 or pos == 32,
+        0x986, 0x988, encode.STL_OPCODE, encode.RED_OPCODE => pos == 24 or pos == 32,
         // ATOMG and ATOMS: the address at 24 and the data at 32. Bits 64..71 hold URZ.
         encode.ATOMG_OPCODE, encode.ATOMS_OPCODE => pos == 24 or pos == 32,
         // Compare-and-swap: the address at 24, the compare operand at 32 and the swap data
@@ -388,7 +388,7 @@ fn dstSpan(opcode: u32, inst: Inst) u32 {
     // the high half of that pair carried no scoreboard tag: an instruction reading only
     // the high half emitted no wait and took the address dword STALE, and a later write to
     // it got no write-after-write protection either.
-    if (opcode == 0x981 or opcode == 0x984 or opcode == 0xb82) return switch (getField(inst, 73, 3)) {
+    if (opcode == 0x981 or opcode == 0x984 or opcode == encode.LDL_OPCODE or opcode == 0xb82) return switch (getField(inst, 73, 3)) {
         @backingInt(encode.MemType.b64) => 2,
         @backingInt(encode.MemType.b128) => 4,
         else => 1,
@@ -492,7 +492,7 @@ fn srcSpan(opcode: u32, inst: Inst, pos: usize) u32 {
     // emits a b64 store for every POINTER value, and a pointer pair whose two halves come
     // from two separate LDCs has a live producer on the HIGH half only, so a wait on `data`
     // alone stores a stale address dword.
-    if ((opcode == 0x986 or opcode == 0x988) and pos == 32)
+    if ((opcode == 0x986 or opcode == 0x988 or opcode == encode.STL_OPCODE) and pos == 32)
         return switch (getField(inst, 73, 3)) {
             @backingInt(encode.MemType.b64) => 2,
             @backingInt(encode.MemType.b128) => 4,
@@ -1036,7 +1036,7 @@ fn hasLargeLdgBatch(insts: []const Inst, idx: usize, block_starts: []const usize
 /// to protect and assigns nothing.
 fn readsLate(opcode: u32) bool {
     if (isVariableLatency(opcode)) return true;
-    return opcode == 0x986 or opcode == 0x988 or // STG, STS
+    return opcode == 0x986 or opcode == 0x988 or opcode == encode.STL_OPCODE or // STG, STS, STL
         opcode == encode.RED_OPCODE or opcode == 0x322; // RED, AST
 }
 
@@ -1365,8 +1365,8 @@ fn isAluOp(opcode: u32) bool {
         0x202, 0x802 => false, // MOV, register and immediate form
         0xb82, 0x321, 0x322 => false, // LDC, ALD, AST
         0xf89, 0x822 => false, // SHFL, FSWZADD
-        0x981, 0x984 => false, // LDG, LDS
-        0x986, 0x988, encode.RED_OPCODE => false, // STG, STS, RED
+        0x981, 0x984, encode.LDL_OPCODE => false, // LDG, LDS, LDL
+        0x986, 0x988, encode.STL_OPCODE, encode.RED_OPCODE => false, // STG, STS, STL, RED
         encode.ATOMG_OPCODE, encode.ATOMS_OPCODE => false,
         encode.ATOMG_CAS_OPCODE, encode.ATOMS_CAS_OPCODE => false,
         encode.HMMA_OPCODE, encode.IMMA_OPCODE => false,

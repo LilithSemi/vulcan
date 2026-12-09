@@ -153,6 +153,15 @@ pub fn decodeOne(w: encode.Inst) Inst {
             d.mnemonic = "STS";
             d.srcs = .{ srcA, srcB, RZ, RZ }; // window offset @24, data @32
         },
+        0x983 => { // LDL (local load: ONE address register)
+            d.mnemonic = "LDL";
+            d.dst = dst;
+            d.srcs = .{ srcA, RZ, RZ, RZ };
+        },
+        0x987 => { // STL (local store: ONE address register)
+            d.mnemonic = "STL";
+            d.srcs = .{ srcA, srcB, RZ, RZ };
+        },
         0xb1d => { // BAR.SYNC (the workgroup barrier)
             // The bare opcode plus the guard predicate, and nothing else. It
             // reads and writes no register. See `encode.barSync`.

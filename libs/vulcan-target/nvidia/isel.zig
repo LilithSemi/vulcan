@@ -6,9 +6,8 @@
 //! predicate register (P0 to P5, where P6 holds the 64-bit-add carry). A COMPUTE kernel
 //! allocates through the SHARED Wimmer-Franz allocator in `wimmer.zig`, the same one the four
 //! CPU backends use, which coalesces a block parameter onto the register of the argument that
-//! feeds it. A graphics SHADER still uses this module's own `assignLocs` linear scan, because a
-//! fragment colour output and a derivative SHFL read registers that are not SSA uses and no
-//! interval over the IR expresses that. See `assignLocsWimmer`. Kernel
+//! feeds it. A graphics shader allocates through it too, and may split a value across registers
+//! or, when `Options.spill_to_local` is set, spill it to local memory. See `assignLocsWimmer`. Kernel
 //! ABI: parameters arrive in constant bank 0 at the caller's `Abi.param_base`,
 //! and `vulcan-gpu` places them. A kernel that
 //! returns a value reads a 64-bit output pointer first (its `ret` stores the
@@ -64,7 +63,7 @@ const bank0: u5 = 0;
 /// clean threshold of 4, with 6 used for margin). Each pad instruction writes
 /// to a dedicated high scratch register, not RZ, because a write to RZ can
 /// retire instantly and skip the cycles the delivery window needs. The register
-/// allocator excludes this register from its pool (see assignLocs).
+/// allocator excludes this register from its pool (see assignLocsWimmer).
 const graphics_prologue_pad: u32 = 6;
 const graphics_pad_reg: u8 = 40;
 const graphics_memory_scratch_reg: u8 = 41;
@@ -107,7 +106,7 @@ fn writesFragDepth(func: *const Function) bool {
 /// tags each color store `color_out` = target*4 + component, so the highest
 /// such tag gives the target count. The ROP reads target T's RGBA from
 /// R[T*4 .. T*4+3] (the fixed fragment-shader-output register block), so N
-/// targets occupy R0..R[4N-1]. assignLocs reserves those registers when N > 1.
+/// targets occupy R0..R[4N-1]. assignLocsWimmer reserves those registers when N > 1.
 /// When N == 1, the existing R0..R3 color path stays unchanged. Returns 1 for a
 /// single-RT or non-fragment shader (the default), up to 8.
 fn colorTargetCount(func: *const Function) u8 {
@@ -589,6 +588,13 @@ pub const Options = struct {
     /// arithmetic gives the same bits fused or not. The flag still covers it, so that one
     /// switch turns off the whole transform when a codegen question is being isolated.
     contract_fma: bool = true,
+
+    /// Let a graphics shader spill values into per-thread local memory when it needs more
+    /// registers than the hardware has. The kernel then reports `LaunchInfo.local_bytes`, and
+    /// the runtime must back that much local memory per thread. With this off, a shader that
+    /// needs a spill fails with `error.Unsupported`. Splitting a value across two registers
+    /// needs no memory and is always allowed on a graphics stage.
+    spill_to_local: bool = false,
 };
 
 /// Lower `func` to a SASS compute kernel under the parameter ABI `a`. The caller owns the result.
@@ -667,7 +673,7 @@ fn compileShaderOwned(allocator: std.mem.Allocator, func: *Function, stage: Stag
 
     // Move each constant byte displacement into the load or store that reads it, so the
     // access carries the offset in its own field instead of an IADD3 chain and a register.
-    // This runs before `assignLocs`, because it REWRITES each access to name the base
+    // This runs before `assignLocsWimmer`, because it REWRITES each access to name the base
     // pointer and the liveness scan must see that. See `foldAddressDisplacements`.
     var disp = DispFold{};
     defer disp.deinit(allocator);
@@ -675,7 +681,7 @@ fn compileShaderOwned(allocator: std.mem.Allocator, func: *Function, stage: Stag
     try sinkUniformLoads(allocator, func, stage);
 
     // Decide which `a * b + c` pairs become ONE fused instruction. This runs before
-    // `assignLocs`, because the allocator has to keep the multiply's operands live as far
+    // `assignLocsWimmer`, because the allocator has to keep the multiply's operands live as far
     // as the add that now reads them. See `FmaFold`.
     var fma = FmaFold{};
     defer fma.deinit(allocator);
@@ -692,14 +698,16 @@ fn compileShaderOwned(allocator: std.mem.Allocator, func: *Function, stage: Stag
     var loc = std.AutoHashMapUnmanaged(Value, Loc){};
     defer loc.deinit(allocator);
     var max_reg: u8 = r_outptr + 1; // the output pointer pair is always live
-    // A COMPUTE kernel goes through the shared Wimmer-Franz allocator. A SHADER stays on this
-    // backend's own `assignLocs`, which extends live ranges for two fragment consumers that are
-    // NOT SSA uses and that no interval over the IR can express. See the section comment above
-    // `assignLocsWimmer`.
+    // Both stages allocate through the shared Wimmer-Franz allocator. A graphics stage also
+    // gets a route, so a value may split across registers and, when the caller allows it,
+    // spill. See `assignLocsWimmer`.
+    var route = Route{ .allow_spill = options.spill_to_local };
+    defer route.deinit(allocator);
     if (stage == .compute) {
-        try assignLocsWimmer(allocator, func, stage, &loc, &max_reg, &fma);
+        try assignLocsWimmer(allocator, func, stage, &loc, &max_reg, &fma, null);
     } else {
-        try assignLocs(allocator, func, stage, &loc, &max_reg, &fma);
+        route.top = try graphicsTopReg(allocator, func, stage, &fma);
+        try assignLocsWimmer(allocator, func, stage, &loc, &max_reg, &fma, &route);
         // Graphics keeps R0..R3 for the ROP and can reserve further low registers for MRT
         // and depth. R40:R41 are outside that architectural output block and outside the
         // allocator pool, so every later graphics reservation starts above both scratches.
@@ -712,7 +720,7 @@ fn compileShaderOwned(allocator: std.mem.Allocator, func: *Function, stage: Stag
         max_reg = @max(max_reg, graphics_memory_scratch_reg);
     }
 
-    // Give each hoisted constant a register above everything `assignLocs` handed
+    // Give each hoisted constant a register above everything the allocator handed
     // out. The prologue below writes them, once each, before the first block. See
     // `commitHoists`.
     try reserveHoistRegs(func, stage, &fma, &max_reg);
@@ -846,7 +854,12 @@ fn compileShaderOwned(allocator: std.mem.Allocator, func: *Function, stage: Stag
         // stale garbage. NAK shuffles the existing, single prologue IPA SSA
         // value for exactly this reason. (This records the base attr slot.
         // Per-component grad slots index from it.)
+        // A parameter the allocator keeps only in a slot arrives in the scratch register,
+        // and the next parameter reuses that register, so its store goes in between.
+        var pending_slot: ?Value = null;
         for (eparams) |p| {
+            try storeFirstSlot(allocator, func, &code, &route, pending_slot);
+            pending_slot = if (route.first_slot.contains(p)) p else null;
             const rd = gprOf(loc, p);
             // gl_VertexIndex / gl_InstanceIndex: a synthesized i32 builtin
             // param the frontend tagged. On Volta and later, a vertex shader
@@ -1015,6 +1028,7 @@ fn compileShaderOwned(allocator: std.mem.Allocator, func: *Function, stage: Stag
             if (stage == .fragment)
                 try deriv.prologue_reg.put(allocator, attr, rd);
         }
+        try storeFirstSlot(allocator, func, &code, &route, pending_slot);
     }
 
     // The hoisted constants of the contracted multiply-add sites: the MULTIPLIER of a
@@ -1045,6 +1059,7 @@ fn compileShaderOwned(allocator: std.mem.Allocator, func: *Function, stage: Stag
     // `checkBarrierConvergence` for the hardware fact behind this.
     try checkBarrierConvergence(allocator, func, &conv, &uni);
 
+    var emit_pos: u32 = 0;
     for (0..nblocks) |bi| {
         const block: Block = @fromBackingInt(@intCast(bi));
         // Reconverge: emit a BSYNC for every divergent region whose join is
@@ -1058,8 +1073,14 @@ fn compileShaderOwned(allocator: std.mem.Allocator, func: *Function, stage: Stag
         }
         var terminated = false;
 
+        // Positions follow `wimmer.buildIntervals`: one for the parameter row, one per
+        // instruction and one for the terminator.
+        emit_pos += 1;
         for (func.blockInsts(block)) |inst| {
+            try replayRoute(allocator, func, &route, &loc, &code, emit_pos);
+            emit_pos += 1;
             try lowerInst(allocator, func, stage, &loc, &code, &tex, &deriv, &math, &shared, &disp, &fma, &pred_fold, &uniform_params, inst);
+            if (func.instResult(inst)) |r| try storeFirstSlot(allocator, func, &code, &route, r);
             if (func.opcode(inst) == .@"if") {
                 // Set up the convergence barrier just before the divergent
                 // branch. BCLEAR initializes the barrier register, and BSSY
@@ -1071,10 +1092,13 @@ fn compileShaderOwned(allocator: std.mem.Allocator, func: *Function, stage: Stag
                     try code.append(allocator, encode.bssy(bar, 0, .{ .stall = 1 }));
                     try fixups.append(allocator, .{ .at = at, .target = @backingInt(conv.merge_of_if[bi]), .is_bssy = true });
                 }
-                try emitIf(allocator, func, stage, &loc, &code, &fixups, bi + 1, func.opcode(inst).@"if");
+                try emitIf(allocator, func, stage, &loc, &code, &fixups, &route, bi, func.opcode(inst).@"if");
                 terminated = true;
             }
         }
+
+        try replayRoute(allocator, func, &route, &loc, &code, emit_pos);
+        emit_pos += 1;
 
         if (!terminated) switch (func.terminator(block) orelse ir.function.Terminator{ .ret = ir.function.Ret.none() }) {
             .ret => |r| {
@@ -1096,9 +1120,12 @@ fn compileShaderOwned(allocator: std.mem.Allocator, func: *Function, stage: Stag
                 }
                 try code.append(allocator, encode.exit(.{ .stall = 1 }));
             },
-            .jump => |j| try emitJump(allocator, func, stage, &loc, &code, &fixups, bi + 1, j),
+            .jump => |j| try emitJump(allocator, func, stage, &loc, &code, &fixups, &route, bi, j),
         };
     }
+
+    // A move the walk never reached would drop a spill or a reload without a diagnostic.
+    if (route.action_next != route.actions.len) return error.Unsupported;
 
     // Patch each control-flow op's relative displacement. The destination is
     // a block start (resolved through block_start) or a direct instruction
@@ -1176,6 +1203,7 @@ fn compileShaderOwned(allocator: std.mem.Allocator, func: *Function, stage: Stag
     // The parameter slice moves from `layout` to the Kernel here, so the Kernel's `deinit`
     // releases it from this point on and the `errdefer layout.deinit` above must not fire.
     const reg_count = regCount(max_reg);
+    if (stage != .compute and reg_count > 255) return error.Unsupported;
     return .{
         .code = out,
         .reg_count = reg_count,
@@ -1189,6 +1217,7 @@ fn compileShaderOwned(allocator: std.mem.Allocator, func: *Function, stage: Stag
             .shared_bytes = shared.total,
             .reg_count = reg_count,
             .barrier_count = barrierCount(func),
+            .local_bytes = route.localBytes(),
         },
     };
 }
@@ -1223,337 +1252,39 @@ fn predOf(loc: std.AutoHashMapUnmanaged(Value, Loc), v: Value) u8 {
 }
 
 const carry_pred: u8 = 6; // predicate reserved for the 64-bit-add carry chain
-const Interval = struct { value: Value, start: u32, end: u32 };
-
-fn lessByStart(_: void, a: Interval, b: Interval) bool {
-    return a.start < b.start;
-}
-
-/// Linear-scan register allocation with reuse. A register frees when its
-/// value's last use passes, so short-lived values (for example, the 32
-/// compares of a lowered integer division) share a small set of registers
-/// instead of each taking a fresh one. Pointers take even-aligned GPR pairs.
-/// Booleans take predicates P0..P5 (P6 is the 64-bit-add carry scratch).
-/// There is no spilling: a class running out returns `error.Unsupported`,
-/// which a real kernel should never hit, since it has 250 or more GPRs.
-fn assignLocs(allocator: std.mem.Allocator, func: *const Function, stage: Stage, loc: *std.AutoHashMapUnmanaged(Value, Loc), max_reg: *u8, fma: *const FmaFold) Error!void {
-    const nval = func.valueCount();
-    if (nval == 0) return;
-    const nblocks = func.blockCount();
-
-    // Live intervals (def to last use) over a block-order linearization,
-    // extended by backward liveness so loop-carried values stay live across
-    // the loop body.
-    const def_pos = try allocator.alloc(u32, nval);
-    defer allocator.free(def_pos);
-    const last_use = try allocator.alloc(u32, nval);
-    defer allocator.free(last_use);
-    const block_end = try allocator.alloc(u32, nblocks);
-    defer allocator.free(block_end);
-    @memset(def_pos, 0);
-    for (last_use) |*l| l.* = 0;
-
-    var pos: u32 = 0;
-    // The position of the last fragment color-output store, and the set of
-    // values that feed a color-output store (see the extension below).
-    // `last_color_pos == 0` means there were no color stores.
-    var last_color_pos: u32 = 0;
-    const feeds_color = try allocator.alloc(bool, nval);
-    defer allocator.free(feeds_color);
-    @memset(feeds_color, false);
-    for (0..nblocks) |bi| {
-        const block: Block = @fromBackingInt(@intCast(bi));
-        for (func.blockParams(block)) |p| {
-            def_pos[@backingInt(p)] = pos;
-            last_use[@backingInt(p)] = pos;
-        }
-        pos += 1;
-        for (func.blockInsts(block)) |inst| {
-            forEachUse(func, inst, last_use, pos);
-            if (func.instResult(inst)) |r| def_pos[@backingInt(r)] = pos;
-            // A contracted multiply-add reads the MULTIPLY'S OPERANDS here, at the add,
-            // because the multiply itself emits nothing. `forEachUse` cannot see that: it
-            // reads the IR, where those operands are read by the multiply and nowhere
-            // else. Left unextended, a value defined between the two takes an operand's
-            // register and the fused instruction multiplies the wrong number, silently.
-            // See `FmaFold`.
-            if (func.instResult(inst)) |r| {
-                if (fma.at.get(r)) |m| {
-                    markUse(last_use, m.mul_a, pos);
-                    if (m.mul_b) |b| markUse(last_use, b, pos);
-                }
-            }
-            // A fragment color-output store: its value lands in a ROP color
-            // register (R0..R3), and the ROP reads all of them together at
-            // EXIT. So every color value must stay live until the last color
-            // store, not just its own. Otherwise the allocator frees a color
-            // value's register after its own, possibly early, store, and
-            // reuses it for a later color value's computation. This
-            // clobbers the first color in its register before the final
-            // color move reads it, causing corruption when dFdx combines
-            // with multi-component output. Record which values feed a color
-            // store, and the position of the last such store.
-            if (func.opcode(inst) == .store) {
-                const st = func.opcode(inst).store;
-                if (attrTag(func, st.ptr, "color_out") != null) {
-                    feeds_color[@backingInt(st.value)] = true;
-                    last_color_pos = pos;
-                }
-            }
-            pos += 1;
-        }
-        block_end[bi] = pos;
-        if (func.terminator(block)) |term| forEachTermUse(func, term, last_use, pos);
-        pos += 1;
-    }
-    // Extend every color-output value's live range to the last color store,
-    // so the four color components occupy four distinct registers that all
-    // stay live to EXIT.
-    if (last_color_pos != 0) {
-        for (0..nval) |v| {
-            if (feeds_color[v] and last_use[v] < last_color_pos) last_use[v] = last_color_pos;
-        }
-    }
-    // Screen-space derivatives: the deriv lowering SHFLs the prologue-IPA'd
-    // varying register, sourced by register, not as a tracked SSA use. So
-    // the linear-scan allocator does not see that use, and would free and
-    // reuse the varying register for a later value, such as the shader's
-    // `*16` immediate, before the SHFL reads it. The SHFL would then shuffle
-    // garbage. This mirrors the color-output fix: find the last grad_buf
-    // load, any `.load` whose pointer is the grad_buf param or
-    // `add(grad_buf, k)`, and extend every fragment input-attribute entry
-    // param's live range to it. This keeps the IPA'd varying registers the
-    // SHFL sources live until the last derivative.
-    var grad_buf_param: ?Value = null;
-    for (func.blockParams(@fromBackingInt(@intCast(0)))) |p| {
-        if (hasGpuKey(func, p, "grad_buf")) {
-            grad_buf_param = p;
-            break;
-        }
-    }
-    if (grad_buf_param) |gbp| {
-        // Pointers that address the grad buffer: the param itself, or
-        // add(param, iconst).
-        const is_grad_ptr = try allocator.alloc(bool, nval);
-        defer allocator.free(is_grad_ptr);
-        @memset(is_grad_ptr, false);
-        is_grad_ptr[@backingInt(gbp)] = true;
-        for (0..nblocks) |bi| {
-            for (func.blockInsts(@fromBackingInt(@intCast(bi)))) |inst| {
-                if (func.opcode(inst) != .arith) continue;
-                const a = func.opcode(inst).arith;
-                if (a.op != .add or a.lhs != gbp) continue;
-                if (func.instResult(inst)) |r| is_grad_ptr[@backingInt(r)] = true;
-            }
-        }
-        // The position of the last grad_buf load (re-walk in the same linearization).
-        var last_grad_pos: u32 = 0;
-        var p2: u32 = 0;
-        for (0..nblocks) |bi| {
-            p2 += 1; // block-param slot (matches the first walk)
-            for (func.blockInsts(@fromBackingInt(@intCast(bi)))) |inst| {
-                if (func.opcode(inst) == .load) {
-                    const l = func.opcode(inst).load;
-                    if (is_grad_ptr[@backingInt(l.ptr)]) last_grad_pos = p2;
-                }
-                p2 += 1;
-            }
-            p2 += 1; // terminator slot
-        }
-        if (last_grad_pos != 0) {
-            for (func.blockParams(@fromBackingInt(@intCast(0)))) |p| {
-                // A fragment input-attribute varying param, IPA'd in the
-                // prologue into the register the SHFL sources. Identified by
-                // the `attr` tag the frontend set.
-                if (attrTag(func, p, "attr") != null) {
-                    const idx = @backingInt(p);
-                    if (last_use[idx] < last_grad_pos) last_use[idx] = last_grad_pos;
-                }
-            }
-        }
-    }
-    // An IPA's register write is not complete when its scoreboard clears. A later op that
-    // overwrites a varying register can lose its own result to the late attribute write, even
-    // though the write-after-write barrier sits in that op's wait mask. On an RTX 5070 a
-    // fragment shader whose FMUL destination reused a dead varying's register dropped that
-    // product in about 30 of 100 runs, and moving the destination off the varying registers
-    // made it exact at the same stalls. Raising the FMUL latency appeared to fix it and did
-    // not: stall 6 passed while both 5 and 7 failed, because a longer stall only widened the
-    // window for the late write to land on top.
-    //
-    // So a varying register is never handed out again. The live range runs to the end of the
-    // shader because nothing here bounds when delivery completes: the scoreboard is the only
-    // signal the hardware gives and this is the case that proves it insufficient.
-    //
-    // The hazard only appears when a varying is dead. A live one is never reused as a
-    // destination, so a shader that reads all its inputs never exposes this, which is why it
-    // survived until a shader declaring four varyings and reading one met the race.
-    //
-    // A VERTEX SHADER IS DELIBERATELY NOT COVERED, though it has the same exposure: with this
-    // rule gated to fragment, a four-input vertex shader that reads one writes onto its
-    // ALD-delivered registers eight times, where the same fragment shader never does. Applying
-    // the rule there closes that and makes the render four times worse, by 16.8 sigma on a
-    // prism horse scene, at an identical instruction count, register count and load count. So
-    // it changes only WHICH registers are assigned, and the backend has a register-assignment
-    // sensitive defect that this steers into. Removing an unproven hazard is not worth waking
-    // a measured one. Cover the vertex stage only with evidence that its exposure fires.
-    if (stage == .fragment) {
-        for (func.blockParams(@fromBackingInt(@intCast(0)))) |p| {
-            if (attrTag(func, p, "attr") != null) last_use[@backingInt(p)] = pos;
-        }
-    }
-    try extendLiveRanges(allocator, func, last_use, block_end);
-
-    var ivals = try allocator.alloc(Interval, nval);
-    defer allocator.free(ivals);
-    for (0..nval) |i| ivals[i] = .{ .value = @fromBackingInt(@intCast(i)), .start = def_pos[i], .end = last_use[i] };
-    std.mem.sort(Interval, ivals, {}, lessByStart);
-
-    // Free pools: GPRs R4..R254 (R0:R3 stay outside the graphics value pool), and
-    // predicates P0..P5. The two high graphics scratch registers are removed below.
-    var gpr_free: [256]bool = @splat(false);
-    for (value_reg_base..encode.RZ) |r| gpr_free[r] = true;
-    gpr_free[graphics_pad_reg] = false; // reserved as the graphics prologue pad scratch
-    gpr_free[graphics_memory_scratch_reg] = false; // paired graphics memory scratch
-    // gl_FragDepth: reserve the ROP depth-output register so no live value
-    // takes it. The frag_depth store moves the depth into it, and it must
-    // stay untouched until EXIT. The register sits past all N color targets
-    // (fragDepthReg), so MRT and depth do not collide.
-    if (writesFragDepth(func)) gpr_free[fragDepthReg(func)] = false;
-    // MRT: for N > 1 render targets, reserve R4..R[4N-1] (RT0 uses the
-    // always-reserved R0..R3). Each color store moves its component into
-    // R[target*4+comp], which the ROP reads at EXIT, so those registers must
-    // stay free of other live values. N == 1 is unchanged.
-    {
-        const nt = colorTargetCount(func);
-        if (nt > 1) {
-            var r: usize = value_reg_base;
-            while (r < @as(usize, nt) * 4) : (r += 1) gpr_free[r] = false;
-        }
-    }
-    var pred_free: [carry_pred]bool = @splat(true);
-
-    const Active = struct { end: u32, loc: Loc, is_ptr: bool };
-    var active: std.ArrayList(Active) = .empty;
-    defer active.deinit(allocator);
-
-    for (ivals) |iv| {
-        // Expire intervals that ended before this one starts, freeing their registers.
-        var w: usize = 0;
-        for (active.items) |a| {
-            if (a.end < iv.start) {
-                switch (a.loc) {
-                    .gpr => |r| {
-                        gpr_free[r] = true;
-                        if (a.is_ptr) gpr_free[r + 1] = true;
-                    },
-                    .pred => |p| pred_free[p] = true,
-                }
-            } else {
-                active.items[w] = a;
-                w += 1;
-            }
-        }
-        active.shrinkRetainingCapacity(w);
-
-        const v = iv.value;
-        const l: Loc = if (isBool(func, v)) blk: {
-            const p = firstFree(pred_free[0..]) orelse return error.Unsupported;
-            pred_free[p] = false;
-            break :blk .{ .pred = @intCast(p) };
-        } else if (isWidePtr(func, v)) blk: {
-            // A 64-bit address needs an aligned pair. A shared address is 32 bits, so it
-            // falls through to the single-register arm below.
-            const r = firstFreePair(gpr_free[0..]) orelse return error.Unsupported;
-            gpr_free[r] = false;
-            gpr_free[r + 1] = false;
-            if (r + 1 > max_reg.*) max_reg.* = @intCast(r + 1);
-            break :blk .{ .gpr = @intCast(r) };
-        } else blk: {
-            const r = firstFreeSingle(gpr_free[0..]) orelse return error.Unsupported;
-            gpr_free[r] = false;
-            if (r > max_reg.*) max_reg.* = @intCast(r);
-            break :blk .{ .gpr = @intCast(r) };
-        };
-        try loc.put(allocator, v, l);
-        try active.append(allocator, .{ .end = iv.end, .loc = l, .is_ptr = isWidePtr(func, v) });
-    }
-}
-
-fn firstFree(pool: []const bool) ?usize {
-    for (pool, 0..) |f, i| if (f) return i;
-    return null;
-}
-
-fn firstFreeSingle(gpr_free: []const bool) ?usize {
-    for (value_reg_base..encode.RZ) |r| if (gpr_free[r]) return r;
-    return null;
-}
-
-fn firstFreePair(gpr_free: []const bool) ?usize {
-    var r: usize = value_reg_base; // R4 is even, so the scan keeps pairs aligned
-    while (r + 1 < encode.RZ) : (r += 2) if (gpr_free[r] and gpr_free[r + 1]) return r;
-    return null;
-}
 
 // ---------------------------------------------------------------------------
-// The shared Wimmer-Franz allocator, THE register allocator for a COMPUTE KERNEL.
+// The shared Wimmer-Franz allocator.
 //
-// `assignLocs` above is a bespoke linear scan with NO coalescing: it gives a block
-// parameter a fresh register and `emitMoves` then copies the incoming argument into it,
-// once per parameter per edge. `wimmer.zig` has interference-aware block-parameter
-// coalescing, which places the parameter on the argument's register and makes that copy a
-// same-register no-op the emitter drops. Measured on the three-kernel comparison against
-// `ptxas`, on an RTX 5070: a four-accumulator loop kernel fell from 59 SASS instructions,
-// 24 declared registers and 15 register copies to 49, 16 and 5, and a naive matmul from 40
-// instructions to 39. Runtime was UNCHANGED on all three, because the copies that vanished
-// were the loop's ENTRY and EXIT shuffles and every one of the five left is inside the body.
+// `wimmer.zig` has interference-aware block-parameter coalescing, which places a parameter on
+// the register of its incoming argument and makes that edge copy a same-register no-op the
+// emitter drops. It also splits live ranges and spills under register pressure.
 //
-// IT COSTS COMPILE TIME. The shared allocator builds real lifetime intervals, runs a scan
-// that can split and spill, and resolves data flow, where `assignLocs` walks the blocks once.
-// Measured with the optimizer off: a 13-instruction kernel went from 6.5 to 15.8 microseconds
-// and the loop kernel above from 24.8 to 100 microseconds. About a fifth of the second figure
-// is the 251-register file, which the scan sweeps per interval; the rest is what the CPU
-// backends already pay. It stays about a hundred times faster than `ptxas`.
+// A compute kernel takes no route, so each value holds one register for its whole life and any
+// allocation that splits or spills is refused. The back edge of a loop still copies: each carried
+// value's chain ends in whatever register its last instruction took. Removing those copies needs
+// unrolling or chain-aware placement, not a better hint.
 //
-// THE BACK EDGE STILL COPIES, and coalescing cannot reach it. Each carried value's chain
-// ends in whatever register the chain's last instruction took, and a chain of four steps
-// over a rotating free pool does not end where it began. The hint that WOULD fix it, a
-// carried value placed on its own parameter's register, is refused because at that point
-// the parameter's register holds a mid-chain value of a NEIGHBOURING chain. Removing those
-// copies needs unrolling (what ptxas does) or chain-aware placement, not a better hint.
+// A graphics shader takes a `Route`. Three things differ from compute:
 //
-// THIS PATH IS COMPUTE ONLY, and that is not a simplification. `assignLocs` extends a live
-// range for two consumers that are NOT SSA uses, and neither can be expressed as an
-// interval over the IR: a fragment colour output that the ROP reads from R0..R3 at EXIT,
-// and a fragment varying register the derivative lowering SHFLs by register NUMBER. See
-// the two comments inside `assignLocs`.
+//   - The prologue pad, the depth output and the extra colour targets are not in the pool.
+//   - Two live ranges are not SSA uses: every value that feeds a colour store lives to the last
+//     colour store, and a fragment varying lives to the end of the shader. `collectKeepAlive`
+//     reports both through `RegDescription.extraLiveRange`.
+//   - A value may split across registers. The emitter replays the route: `replayRoute` emits the
+//     moves at their position and re-points each split value, and `emitRoutedMoves` emits the
+//     moves on a control-flow edge.
 //
-// WHAT A SHADER WOULD NEED to follow, stated so the next person does not have to rederive
-// it. One new optional hook on `wimmer.RegDescription`, in the style of `regWidth` and
-// `fusedOperands`:
+// A spill uses per-thread local memory (STL and LDL, 8 bytes per slot) and is off unless the
+// caller sets `Options.spill_to_local`, because the runtime must back `LaunchInfo.local_bytes`.
+// A value with no register at its definition is written to `graphics_pad_reg` and stored at once.
+// A predicate never splits or spills, because the class scratch is the carry predicate.
 //
-//     extraLiveRange: ?*const fn (ctx, func, v) ?u32
+// The allocator has no rematerialisation. A graphics shader reloads a spilled uniform load from
+// local memory, where it could issue the load again.
 //
-// It answers "value v stays live at least to POSITION p", and `buildIntervals` adds
-// `[def(v), p + 1)` to that value's ranges with no use at `p`. The position is in the
-// allocator's own numbering, which this backend can reproduce exactly: `buildIntervals` and
-// `assignLocs` number a function identically (one slot for the block-parameter row, one per
-// instruction, one for the terminator), so the walk that finds the last colour store already
-// gives the right number. The three registers `assignLocs` keeps out of its pool (the
-// graphics prologue pad, the fragment depth output, the extra MRT colour registers) need no
-// new mechanism at all: they simply leave `RegClass.allocatable`.
-//
-// IT WAS NOT DONE HERE, and the reason is evidence, not effort. This repository executes
-// COMPUTE kernels on real silicon and only inspects the STRUCTURE of a shader, so a shader
-// allocation regression would not be caught by any test that runs. A register allocator
-// gives a silently wrong answer when it is wrong, so the shader path waits for an execution
-// test, not for a hook.
-//
-// IT ALSO CANNOT SPILL. The emitter has no place to put `Allocation.actions`, a
-// cross-block location change, or a `Location.slot`, and a dropped spill move is a silently
-// wrong answer. So this REFUSES every allocation that needs one, rather than emitting
-// code that loses it. See `wimmerLocsFrom`.
+// The hoisted constants, texture blocks, derivative scratch and math scratch take registers
+// above the values, so `graphicsTopReg` lowers the top of the pool by what they need.
 // ---------------------------------------------------------------------------
 
 /// The general-register class index in the `wimmer.RegDescription` this backend builds.
@@ -1565,7 +1296,7 @@ const pred_class: u16 = 1;
 /// sharing is safe only because NO PREDICATE EVER MOVES on this backend.
 ///
 /// `wimmer.orderMoves` needs one reserved scratch per class to break a parallel-move cycle, and
-/// every predicate is already spoken for: P0..P5 are the pool `assignLocs` hands out, P6 carries
+/// every predicate is already spoken for: P0..P5 are the pool `assignLocsWimmer` hands out, P6 carries
 /// the 64-bit-add carry chain, and P7 is PT, the hardware always-true predicate, which is not
 /// assignable. Shrinking the pool to make room would cost a predicate the old allocator gave out,
 /// which is a regression on a cutover.
@@ -1578,12 +1309,58 @@ const pred_class: u16 = 1;
 /// silently going missing.
 const wimmer_pred_scratch: u8 = carry_pred;
 
-/// The predicates the shared allocator may hand out: P0..P5, the same pool `assignLocs` uses.
+/// The predicates the shared allocator may hand out: P0..P5, the same pool `assignLocsWimmer` uses.
 const wimmer_pred_count: u8 = carry_pred;
 
 /// The context the `wimmer.RegDescription` hooks read. `func` arrives as a hook argument, so
-/// only the contraction decision has to be carried.
-const WimmerCtx = struct { fma: *const FmaFold };
+/// only the contraction decision and the keep-alive positions have to be carried.
+const WimmerCtx = struct {
+    fma: *const FmaFold,
+    keep_alive: *const std.AutoHashMapUnmanaged(Value, u32),
+};
+
+/// The position a value must stay live to although no instruction reads it there.
+fn wimmerExtraLiveRange(ctx: *const anyopaque, func: *const Function, v: Value) ?u32 {
+    _ = func;
+    const self: *const WimmerCtx = @ptrCast(@alignCast(ctx));
+    return self.keep_alive.get(v);
+}
+
+/// Find the graphics values that live in a register the hardware reads by number. Positions
+/// follow the numbering of `wimmer.buildIntervals`.
+///
+/// Every value that feeds a colour store stays live to the last colour store. A fragment
+/// varying stays live to the end of the shader, because its register is never handed out
+/// again: a late attribute write can land on the register of a dead varying. A vertex shader
+/// has the same exposure, and closing it made a prism horse scene four times worse at the same
+/// instruction and register count, so the rule stays fragment only.
+fn collectKeepAlive(allocator: std.mem.Allocator, func: *const Function, stage: Stage, keep: *std.AutoHashMapUnmanaged(Value, u32)) Error!void {
+    if (stage == .compute) return;
+    var feeds: std.ArrayList(Value) = .empty;
+    defer feeds.deinit(allocator);
+    var last_color: u32 = 0;
+    var pos: u32 = 0;
+    for (0..func.blockCount()) |bi| {
+        const block: Block = @fromBackingInt(@intCast(bi));
+        pos += 1;
+        for (func.blockInsts(block)) |inst| {
+            if (func.opcode(inst) == .store) {
+                const st = func.opcode(inst).store;
+                if (attrTag(func, st.ptr, "color_out") != null) {
+                    try feeds.append(allocator, st.value);
+                    last_color = pos;
+                }
+            }
+            pos += 1;
+        }
+        pos += 1;
+    }
+    for (feeds.items) |v| try keep.put(allocator, v, last_color);
+    if (stage != .fragment) return;
+    for (func.blockParams(@fromBackingInt(@intCast(0)))) |p| {
+        if (attrTag(func, p, "attr") != null) try keep.put(allocator, p, pos - 1);
+    }
+}
 
 /// A boolean takes a predicate, everything else a general register.
 fn wimmerClassOf(ctx: *const anyopaque, func: *const Function, v: Value) u16 {
@@ -1602,7 +1379,7 @@ fn wimmerUseKind(ctx: *const anyopaque, func: *const Function, inst: ir.function
 }
 
 /// A 64-bit address occupies an even-aligned GPR pair, everything else one register. This is
-/// the same width question `isWidePtr` answers for `assignLocs`, asked through the shared
+/// the same width question `isWidePtr` answers for `assignLocsWimmer`, asked through the shared
 /// allocator's hook.
 fn wimmerRegWidth(ctx: *const anyopaque, func: *const Function, v: Value) wimmer.RegWidth {
     _ = ctx;
@@ -1623,7 +1400,7 @@ fn wimmerLateRead(ctx: *const anyopaque, func: *const Function, inst: ir.functio
 ///
 /// The multiply sources, read by the multiply in the IR, would otherwise die there. The fused
 /// instruction would then multiply whatever landed in their registers, with no diagnostic. This is
-/// the same live-range extension `assignLocs` makes from `fma.at`.
+/// the same live-range extension `assignLocsWimmer` makes from `fma.at`.
 ///
 /// The product, counted as a use it is not, would otherwise hold a register ACROSS the fused
 /// instruction. That blocks the register the result wants, which on a loop back edge is the very
@@ -1651,13 +1428,22 @@ fn wimmerFusedOperands(ctx: *const anyopaque, func: *const Function, inst: ir.fu
 }
 
 /// Build the register model this backend hands the shared allocator. The caller owns the
-/// result and must call `deinit`.
-fn nvidiaRegDescription(allocator: std.mem.Allocator, ctx: *const WimmerCtx) Error!wimmer.RegDescription {
-    // GPRs R4..R254. R0 and R1 are the prologue scratch pair, R2:R3 is the output pointer, and
-    // R255 is RZ. R254 is the last assignable register, matching `firstFreeSingle`.
-    const gprs = try allocator.alloc(u16, encode.RZ - value_reg_base);
+/// result and must call `deinit`. `top` is the highest register a value may take.
+fn nvidiaRegDescription(allocator: std.mem.Allocator, ctx: *const WimmerCtx, func: *const Function, stage: Stage, top: u8) Error!wimmer.RegDescription {
+    // GPRs R4..top. R0 and R1 are the compute prologue scratch pair, R2:R3 is the compute output
+    // pointer, and R255 is RZ. A graphics stage also leaves out the registers the prologue or
+    // the ROP owns: the pad pair, the depth output and the extra colour targets.
+    var pool: std.ArrayList(u16) = .empty;
+    errdefer pool.deinit(allocator);
+    const depth_reg: ?u8 = if (stage == .fragment and writesFragDepth(func)) fragDepthReg(func) else null;
+    const mrt_regs: u32 = if (stage == .fragment) (if (colorTargetCount(func) > 1) @as(u32, colorTargetCount(func)) * 4 else 0) else 0;
+    for (value_reg_base..@as(usize, top) + 1) |r| {
+        if (stage != .compute and (r == graphics_pad_reg or r == graphics_memory_scratch_reg)) continue;
+        if ((depth_reg != null and r == depth_reg.?) or r < mrt_regs) continue;
+        try pool.append(allocator, @intCast(r));
+    }
+    const gprs = try pool.toOwnedSlice(allocator);
     errdefer allocator.free(gprs);
-    for (gprs, 0..) |*g, i| g.* = @intCast(value_reg_base + i);
     // P0..P5. See `wimmer_pred_scratch` for where P6 and P7 went.
     const preds = try allocator.alloc(u16, wimmer_pred_count);
     errdefer allocator.free(preds);
@@ -1669,8 +1455,7 @@ fn nvidiaRegDescription(allocator: std.mem.Allocator, ctx: *const WimmerCtx) Err
         .name = "gpr",
         .allocatable = gprs,
         .callee_saved = try allocator.alloc(u16, 0),
-        // A kernel is a leaf, so nothing spills and no slot is ever laid out. The size still has
-        // to cover the class's widest value, a 64-bit address pair, in case one ever is.
+        // One slot holds the widest value of the class, a 64-bit address pair.
         .slot_bytes = 8,
     };
     classes[pred_class] = .{
@@ -1684,7 +1469,7 @@ fn nvidiaRegDescription(allocator: std.mem.Allocator, ctx: *const WimmerCtx) Err
     errdefer allocator.free(scratch);
     // R0 is the base of the reserved R0:R1 prologue scratch PAIR, which is what a routed move of
     // a 64-bit address needs. `assertScratchFitsWidth` re-checks that, so this is not a promise.
-    scratch[gpr_class] = r_scratch;
+    scratch[gpr_class] = if (stage == .compute) r_scratch else graphics_pad_reg;
     scratch[pred_class] = wimmer_pred_scratch;
 
     return .{
@@ -1705,8 +1490,14 @@ fn nvidiaRegDescription(allocator: std.mem.Allocator, ctx: *const WimmerCtx) Err
         .hosts_critical_edge_moves = true,
         .regWidth = wimmerRegWidth,
         .fusedOperands = wimmerFusedOperands,
-        .lateRead = wimmerLateRead,
+        // The scheduler arms a read barrier on a load whose address register is overwritten later,
+        // so a graphics stage does not hold an address live past the load.
+        .lateRead = if (stage == .compute) wimmerLateRead else null,
         .copySource = wimmerCopySource,
+        .extraLiveRange = wimmerExtraLiveRange,
+        // A graphics shader loaded as raw SASS runs under the pipeline default register count, so
+        // it keeps its registers low.
+        .prefer_low_registers = stage != .compute,
     };
 }
 
@@ -1752,68 +1543,196 @@ fn wimmerCopySource(ctx: *const anyopaque, func: *const Function, v: Value) ?Val
     };
 }
 
-/// Turn a completed `wimmer.Allocation` into the one-location-per-value map the emitter reads,
-/// REFUSING anything this emitter cannot realize.
+/// The highest register a graphics value may take. The launch descriptor holds at most 255
+/// registers per thread, and `regCount` adds the two registers the hardware keeps and rounds
+/// to a multiple of eight, so R245 is the last register that count can cover.
+const graphics_top_reg: u8 = 245;
+
+/// What the emitter replays for an allocation that splits or spills a value. A compute
+/// kernel passes no route and keeps the one-register-per-value rule.
+const Route = struct {
+    /// Input: the highest register the allocator may hand out.
+    top: u8 = graphics_top_reg,
+    /// Input: whether a value may live in local memory.
+    allow_spill: bool = false,
+    /// Output: the intra-block moves, spills and reloads, in position order.
+    actions: []wimmer.Action = &.{},
+    /// Output: the ordered moves on each control-flow edge.
+    edge_moves: []wimmer.EdgeMoves = &.{},
+    /// Output: where each split value moves to, in position order. Register segments only.
+    changes: []Change = &.{},
+    /// Output: the slot of each value that has no register at its definition.
+    first_slot: std.AutoHashMapUnmanaged(Value, u32) = .empty,
+    /// Output: the local-memory slots in use.
+    slots: u32 = 0,
+    /// Output: whether the emitter must replay `actions`, `changes` and `edge_moves`.
+    active: bool = false,
+    /// Replay state: how many actions and changes the emitter has consumed.
+    action_next: usize = 0,
+    change_next: usize = 0,
+
+    const Change = struct { at: u32, value: Value, loc: Loc };
+
+    /// The bytes one slot takes in local memory.
+    const slot_bytes: u32 = 8;
+
+    fn localBytes(self: *const Route) u32 {
+        return self.slots * slot_bytes;
+    }
+
+    fn deinit(self: *Route, allocator: std.mem.Allocator) void {
+        allocator.free(self.actions);
+        for (self.edge_moves) |em| allocator.free(em.moves);
+        allocator.free(self.edge_moves);
+        allocator.free(self.changes);
+        self.first_slot.deinit(allocator);
+        self.* = undefined;
+    }
+};
+
+/// Turn a completed `wimmer.Allocation` into the location map the emitter reads.
 ///
-/// The emitter looks a value up once, in `loc`, and uses that answer everywhere. So a value
-/// this backend can emit must hold ONE register for its whole life. The shared allocator may
-/// instead split a value across two registers, put it in a spill slot, or ask for a move on a
-/// control-flow edge, and this emitter has nowhere to put any of the three: `Allocation.actions`
-/// and `needs_resolution` are both unhandled, and a dropped spill move is a silently wrong
-/// answer, the failure this project has shipped most often. Each one is refused here.
+/// The emitter looks a value up in `loc` and uses that answer for the instruction it lowers. With
+/// no `route`, a value must hold ONE register for its whole life, and this refuses a split, a
+/// spill slot, an action or a cross-block location change, because the emitter has nowhere to put
+/// them and a dropped move is a silently wrong answer. With a `route`, `loc` holds the first
+/// location of each value, and the route carries the rest for the emitter to replay.
 ///
-/// `edge_moves` is NOT refused wholesale, and that is deliberate. With every value on one
-/// register for its whole life, the only move the resolver can produce is a block parameter
-/// reading its incoming argument, which `emitMoves` recomputes from `loc` and emits as its own
-/// parallel copy. Coalescing makes most of those same-register, and `emitMoves` drops those.
-/// A PREDICATE move is refused, because the predicate class scratch is the 64-bit-add carry
-/// predicate and a routed move would destroy a carry. See `wimmer_pred_scratch`.
+/// `edge_moves` is not refused wholesale. With every value on one register, the only move the
+/// resolver can produce is a block parameter reading its incoming argument, which `emitMoves`
+/// recomputes from `loc` and emits as its own parallel copy. A predicate move is refused in both
+/// modes, because the predicate class scratch is the 64-bit-add carry predicate and a routed move
+/// would destroy a carry. See `wimmer_pred_scratch`.
 fn wimmerLocsFrom(
     allocator: std.mem.Allocator,
     func: *const Function,
-    result: *const wimmer.Allocation,
+    result: *wimmer.Allocation,
     loc: *std.AutoHashMapUnmanaged(Value, Loc),
     max_reg: *u8,
+    route: ?*Route,
 ) Error!void {
-    if (result.needs_resolution) return error.Unsupported;
-    if (result.actions.len != 0) return error.Unsupported;
-    for (result.slot_count_per_class) |n| {
-        if (n != 0) return error.Unsupported;
+    if (route == null) {
+        if (result.needs_resolution) return error.Unsupported;
+        if (result.actions.len != 0) return error.Unsupported;
+        for (result.slot_count_per_class) |n| {
+            if (n != 0) return error.Unsupported;
+        }
     }
     for (result.edge_moves) |em| {
         for (em.moves) |m| {
             if (m.class == pred_class) return error.Unsupported;
         }
     }
+    if (route != null) {
+        for (result.actions) |a| {
+            if (a.class == pred_class) return error.Unsupported;
+        }
+        if (slotCount(result, pred_class) != 0) return error.Unsupported;
+    }
+
+    var changes: std.ArrayList(Route.Change) = .empty;
+    errdefer changes.deinit(allocator);
     var it = result.segments.iterator();
     while (it.next()) |e| {
         const v = e.key_ptr.*;
         const segs = e.value_ptr.*;
-        if (segs.len != 1) return error.Unsupported;
-        const reg = switch (segs[0].loc) {
-            .reg => |r| r,
-            .slot => return error.Unsupported,
-        };
-        if (isBool(func, v)) {
-            std.debug.assert(reg < wimmer_pred_count);
-            try loc.put(allocator, v, .{ .pred = @intCast(reg) });
-            continue;
-        }
+        if (route == null and segs.len != 1) return error.Unsupported;
+        const bool_value = isBool(func, v);
+        if (bool_value and segs.len != 1) return error.Unsupported;
         const wide = isWidePtr(func, v);
-        const top: u16 = reg + @intFromBool(wide);
-        // Recomputed, not trusted. A base below the pool would sit on the output pointer, an odd
-        // base would split a 64-bit address across a pair boundary, and a span reaching RZ would
-        // address through the zero register, which reads as zero and drops every write.
-        std.debug.assert(reg >= value_reg_base and top < encode.RZ);
-        std.debug.assert(!wide or reg % 2 == 0);
-        if (top > max_reg.*) max_reg.* = @intCast(top);
-        try loc.put(allocator, v, .{ .gpr = @intCast(reg) });
+        for (segs, 0..) |seg, i| {
+            const reg = switch (seg.loc) {
+                .reg => |r| r,
+                .slot => |n| {
+                    const r = route orelse return error.Unsupported;
+                    if (bool_value) return error.Unsupported;
+                    // The defining instruction writes the scratch register, and the emitter
+                    // stores it to the slot right after. See `storeFirstSlot`.
+                    if (i == 0) {
+                        try loc.put(allocator, v, .{ .gpr = graphics_pad_reg });
+                        try r.first_slot.put(allocator, v, n);
+                    }
+                    continue;
+                },
+            };
+            if (bool_value) {
+                std.debug.assert(reg < wimmer_pred_count);
+                try loc.put(allocator, v, .{ .pred = @intCast(reg) });
+                continue;
+            }
+            const top: u16 = reg + @intFromBool(wide);
+            // Recomputed, not trusted. A base below the pool would sit on the output pointer, an odd
+            // base would split a 64-bit address across a pair boundary, and a span reaching RZ would
+            // address through the zero register, which reads as zero and drops every write.
+            std.debug.assert(reg >= value_reg_base and top < encode.RZ);
+            std.debug.assert(!wide or reg % 2 == 0);
+            if (top > max_reg.*) max_reg.* = @intCast(top);
+            const l: Loc = .{ .gpr = @intCast(reg) };
+            // A value that starts in a slot takes its first register from its first change.
+            if (i == 0) {
+                try loc.put(allocator, v, l);
+            } else {
+                try changes.append(allocator, .{ .at = seg.from, .value = v, .loc = l });
+            }
+        }
     }
+
+    const r = route orelse return;
+    std.mem.sort(Route.Change, changes.items, {}, struct {
+        fn lessThan(_: void, a: Route.Change, b: Route.Change) bool {
+            return a.at < b.at;
+        }
+    }.lessThan);
+    r.changes = try changes.toOwnedSlice(allocator);
+    r.actions = result.actions;
+    result.actions = &.{};
+    r.edge_moves = result.edge_moves;
+    result.edge_moves = &.{};
+    r.slots = slotCount(result, gpr_class);
+    r.active = r.changes.len != 0 or r.actions.len != 0 or r.slots != 0 or result.needs_resolution;
 }
 
-/// Register allocation through the shared Wimmer-Franz allocator. THE allocator for a compute
-/// kernel. Refuses a shader stage, and any allocation this emitter cannot realize. See the
-/// section comment above.
+/// The highest register the allocator may give a graphics value. The hoisted constants, texture
+/// blocks, derivative scratch and math scratch take registers above the values, so a trial run
+/// of the same reservations from the bottom of the file counts how many they need. The extra
+/// 8 covers the alignment each block adds when it follows the real watermark.
+fn graphicsTopReg(allocator: std.mem.Allocator, func: *const Function, stage: Stage, fma: *const FmaFold) Error!u8 {
+    const start: u8 = value_reg_base - 1;
+    var probe: u8 = start;
+    var probe_fold = fma.*;
+    try reserveHoistRegs(func, stage, &probe_fold, &probe);
+    var tex = TexLowering.init(allocator);
+    defer tex.deinit();
+    try tex.scan(func, &probe, stage);
+    var deriv = DerivLowering.init(allocator);
+    defer deriv.deinit();
+    try deriv.scan(func, &probe);
+    var math = MathLowering.init(allocator);
+    defer math.deinit();
+    try math.scan(func, &probe);
+    const needed: u32 = @as(u32, probe - start) + 8;
+    if (needed + value_reg_base > graphics_top_reg) return error.Unsupported;
+    return @intCast(graphics_top_reg - needed);
+}
+
+/// How many spill slots the allocation uses in `class`.
+fn slotCount(result: *const wimmer.Allocation, class: u16) u32 {
+    return if (class < result.slot_count_per_class.len) result.slot_count_per_class[class] else 0;
+}
+
+/// Whether a shader reads its varying registers by number, so the allocator must keep each one
+/// in the register the prologue interpolated it into. The derivative lowering shuffles them.
+fn pinsVaryings(func: *const Function, stage: Stage) bool {
+    if (stage != .fragment) return false;
+    for (func.blockParams(@fromBackingInt(@intCast(0)))) |p| {
+        if (hasGpuKey(func, p, "grad_buf")) return true;
+    }
+    return false;
+}
+
+/// Register allocation through the shared Wimmer-Franz allocator. A compute kernel passes no
+/// `route`. A graphics stage passes one and gets splits and, when `route.allow_spill` is set,
+/// spills. See `wimmerLocsFrom`.
 fn assignLocsWimmer(
     allocator: std.mem.Allocator,
     func: *const Function,
@@ -1821,16 +1740,32 @@ fn assignLocsWimmer(
     loc: *std.AutoHashMapUnmanaged(Value, Loc),
     max_reg: *u8,
     fma: *const FmaFold,
+    route: ?*Route,
 ) Error!void {
-    if (stage != .compute) return error.Unsupported;
+    if ((stage == .compute) != (route == null)) return error.Unsupported;
     if (func.valueCount() == 0) return;
 
-    const ctx = WimmerCtx{ .fma = fma };
-    var desc = try nvidiaRegDescription(allocator, &ctx);
+    var keep: std.AutoHashMapUnmanaged(Value, u32) = .empty;
+    defer keep.deinit(allocator);
+    try collectKeepAlive(allocator, func, stage, &keep);
+    const ctx = WimmerCtx{ .fma = fma, .keep_alive = &keep };
+    const top: u8 = if (route) |r| r.top else encode.RZ - 1;
+    var desc = try nvidiaRegDescription(allocator, &ctx, func, stage, top);
     defer desc.deinit(allocator);
     var result = try wimmer.allocate(allocator, func, &desc);
     defer result.deinit(allocator);
-    try wimmerLocsFrom(allocator, func, &result, loc, max_reg);
+    if (route) |r| {
+        if (!r.allow_spill and slotCount(&result, gpr_class) != 0) return error.Unsupported;
+        if (pinsVaryings(func, stage)) {
+            for (func.blockParams(@fromBackingInt(@intCast(0)))) |p| {
+                if (attrTag(func, p, "attr") == null) continue;
+                if (result.segments.get(p)) |segs| {
+                    if (segs.len != 1) return error.Unsupported;
+                }
+            }
+        }
+    }
+    try wimmerLocsFrom(allocator, func, &result, loc, max_reg, route);
 }
 
 fn isBool(func: *const Function, v: Value) bool {
@@ -2071,7 +2006,7 @@ fn collapsePointerAddChains(func: *Function) void {
 /// the base's range at the address instruction and hand its register to the next value
 /// before the access read it.
 ///
-/// This runs BEFORE `assignLocs`, for that reason, and therefore before `TexLowering` and
+/// This runs BEFORE `assignLocsWimmer`, for that reason, and therefore before `TexLowering` and
 /// `DerivLowering` scan. `addrChainStep` refuses every pointer either of those owns.
 fn foldAddressDisplacements(allocator: std.mem.Allocator, func: *Function, out: *DispFold) Error!void {
     const nblocks = func.blockCount();
@@ -2239,7 +2174,7 @@ const HoistCand = struct {
 /// THE MULTIPLY'S OPERANDS MUST STILL BE IN THEIR REGISTERS AT THE ADD. The multiply no
 /// longer reads them where it stood, so nothing but this would keep them: the linear-scan
 /// allocator ends a value's interval at its last use, which for such an operand was the
-/// multiply. `assignLocs` therefore extends both operands to the add, and the scan below
+/// multiply. `assignLocsWimmer` therefore extends both operands to the add, and the scan below
 /// is what tells it which those are. Without that extension a value defined between the
 /// multiply and the add can take an operand's register and the fused instruction
 /// multiplies the wrong number, with no diagnostic.
@@ -2421,10 +2356,10 @@ fn scanPredicateAnds(allocator: std.mem.Allocator, func: *const Function, out: *
     }
 }
 
-/// Give every hoisted constant a register above all the registers `assignLocs` handed out,
+/// Give every hoisted constant a register above all the registers `assignLocsWimmer` handed out,
 /// and step over the few the shader writes through another path.
 ///
-/// THE REGISTERS THIS SKIPS ARE IN NO POOL. `assignLocs` takes the graphics prologue pad,
+/// THE REGISTERS THIS SKIPS ARE IN NO POOL. `assignLocsWimmer` takes the graphics prologue pad,
 /// the fragment depth output and the extra MRT color registers out of its free list, and
 /// none of the three is covered by the `max_reg` watermark, because nothing is ALLOCATED
 /// into them. A hoisted constant put on one of them would be overwritten by the pad MOV or
@@ -2440,7 +2375,7 @@ fn reserveHoistRegs(func: *const Function, stage: Stage, fold: *FmaFold, max_reg
     }
 }
 
-/// Whether register `r` is one `assignLocs` reserves outside its pool. See `reserveHoistRegs`.
+/// Whether register `r` is one `assignLocsWimmer` reserves outside its pool. See `reserveHoistRegs`.
 fn hoistRegTaken(func: *const Function, stage: Stage, r: u8) bool {
     if (stage != .compute and (r == graphics_pad_reg or r == graphics_memory_scratch_reg)) return true;
     if (stage == .fragment) {
@@ -2890,11 +2825,11 @@ fn isWidePtr(func: *const Function, v: Value) bool {
 /// with no diagnostic: a byte store destroyed the three bytes next to it, and a 64-bit load
 /// took only the low half.
 ///
-/// A value 32 bits wide or narrower lands in ONE GPR, which is what `assignLocs` gives it, so
+/// A value 32 bits wide or narrower lands in ONE GPR, which is what `assignLocsWimmer` gives it, so
 /// every such width is emitted here. A narrow load extends into the whole register, signed or
 /// unsigned to match the type.
 ///
-/// A 64-BIT SCALAR is refused, and that refusal is deliberate. `assignLocs` gives a pointer an
+/// A 64-BIT SCALAR is refused, and that refusal is deliberate. `assignLocsWimmer` gives a pointer an
 /// aligned GPR pair, but it gives every other non-boolean value exactly ONE register, and this
 /// backend has no 64-bit scalar arithmetic: an `arith` on an i64 lowers to a single 32-bit
 /// IADD3 or IMAD over the low half. A B64 load would therefore write a register the allocator
@@ -3224,7 +3159,7 @@ fn emitComputeBuiltin(
 /// 4-aligned would move every pointer off it. So the alignment is checked and not assumed,
 /// and a misaligned offset takes the two-LDC path that always worked.
 ///
-/// `dst` is even, because `assignLocs` gives every 64-bit address an aligned pair.
+/// `dst` is even, because `assignLocsWimmer` gives every 64-bit address an aligned pair.
 fn emitPointerLdc(
     allocator: std.mem.Allocator,
     code: *std.ArrayList(Inst),
@@ -4258,7 +4193,7 @@ fn lowerInst(allocator: std.mem.Allocator, func: *const Function, stage: Stage, 
                 try code.append(allocator, encode.ast(attr, gprOf(loc.*, st.value), 1, .{}));
             } else if (attrTag(func, st.ptr, "frag_depth") != null) {
                 // gl_FragDepth: move the shader-computed depth into the ROP
-                // depth-output register, reserved in assignLocs past all N
+                // depth-output register, reserved in assignLocsWimmer past all N
                 // color targets. The SPH's OMAP_DEPTH makes the ROP read
                 // the fragment depth from here instead of the interpolated
                 // z value.
@@ -4268,7 +4203,7 @@ fn lowerInst(allocator: std.mem.Allocator, func: *const Function, stage: Stage, 
                 // target T's RGBA from R[T*4 .. T*4+3] at EXIT, so `comp`
                 // (= target*4 + component) moves into R<comp>. R0..R3 (RT0)
                 // are always reserved. R4..R[4N-1] (RT1+) are reserved in
-                // assignLocs when the shader is MRT. The register allocator
+                // assignLocsWimmer when the shader is MRT. The register allocator
                 // extends every color value's live range to the last color
                 // store, so the color values occupy distinct registers that
                 // all stay live to EXIT. The source register read here is
@@ -4808,7 +4743,8 @@ fn isSignedRaw(func: *const Function, v: Value) bool {
     };
 }
 
-fn emitIf(allocator: std.mem.Allocator, func: *const Function, stage: Stage, loc: *std.AutoHashMapUnmanaged(Value, Loc), code: *std.ArrayList(Inst), fixups: *std.ArrayList(Fixup), next: usize, cf: ir.function.If) Error!void {
+fn emitIf(allocator: std.mem.Allocator, func: *const Function, stage: Stage, loc: *std.AutoHashMapUnmanaged(Value, Loc), code: *std.ArrayList(Inst), fixups: *std.ArrayList(Fixup), route: *const Route, bi: usize, cf: ir.function.If) Error!void {
+    const next = bi + 1;
     const pred = predOf(loc.*, cf.cond);
     // Each path's phi edge moves must execute only on that path. The old
     // layout emitted the `then` moves unconditionally, before the guarded
@@ -4827,7 +4763,7 @@ fn emitIf(allocator: std.mem.Allocator, func: *const Function, stage: Stage, loc
     const skip_else = code.items.len;
     try code.append(allocator, encode.bra(0, .{ .pred = pred })); // taken if cond -> L_then
     // else path
-    try emitMoves(allocator, func, stage, loc, code, cf.@"else");
+    try emitMoves(allocator, func, stage, loc, code, route, bi, cf.@"else");
     const else_bra = code.items.len;
     try code.append(allocator, encode.bra(0, .{}));
     try fixups.append(allocator, .{ .at = else_bra, .target = @backingInt(cf.@"else".target) });
@@ -4836,7 +4772,7 @@ fn emitIf(allocator: std.mem.Allocator, func: *const Function, stage: Stage, loc
     // of two: the old layout landed it on a bare trampoline BRA that only
     // existed to reach moves that were not there.
     const then_moves_start = code.items.len;
-    try emitMoves(allocator, func, stage, loc, code, cf.then);
+    try emitMoves(allocator, func, stage, loc, code, route, bi, cf.then);
     if (code.items.len == then_moves_start) {
         try fixups.append(allocator, .{ .at = skip_else, .target = @backingInt(cf.then.target) });
         return;
@@ -4854,14 +4790,67 @@ fn emitIf(allocator: std.mem.Allocator, func: *const Function, stage: Stage, loc
     }
 }
 
-fn emitJump(allocator: std.mem.Allocator, func: *const Function, stage: Stage, loc: *std.AutoHashMapUnmanaged(Value, Loc), code: *std.ArrayList(Inst), fixups: *std.ArrayList(Fixup), next: usize, jump: ir.function.Jump) Error!void {
-    try emitMoves(allocator, func, stage, loc, code, jump);
+fn emitJump(allocator: std.mem.Allocator, func: *const Function, stage: Stage, loc: *std.AutoHashMapUnmanaged(Value, Loc), code: *std.ArrayList(Inst), fixups: *std.ArrayList(Fixup), route: *const Route, bi: usize, jump: ir.function.Jump) Error!void {
+    const next = bi + 1;
+    try emitMoves(allocator, func, stage, loc, code, route, bi, jump);
     // The same fallthrough rule as the then-branch of an `if`: a jump to the next
     // emitted block needs no BRA.
     if (@backingInt(jump.target) == next) return;
     const at = code.items.len;
     try code.append(allocator, encode.bra(0, .{}));
     try fixups.append(allocator, .{ .at = at, .target = @backingInt(jump.target) });
+}
+
+/// Emit one whole-value location change: a register copy, a spill to local memory or a reload.
+/// A 64-bit address moves as a pair. The allocator never asks for a slot-to-slot move, because
+/// it routes one through the class scratch.
+fn emitLocMove(allocator: std.mem.Allocator, code: *std.ArrayList(Inst), src: wimmer.Location, dst: wimmer.Location, wide: bool) Error!void {
+    const ty: encode.MemType = if (wide) .b64 else .b32;
+    switch (src) {
+        .reg => |s| switch (dst) {
+            .reg => |d| {
+                var i: u8 = 0;
+                while (i < @as(u8, if (wide) 2 else 1)) : (i += 1) {
+                    if (d + i != s + i) try code.append(allocator, encode.movReg(@intCast(d + i), @intCast(s + i), .{}));
+                }
+            },
+            .slot => |n| try code.append(allocator, encode.stlAt(@intCast(s), @intCast(n * Route.slot_bytes), ty, .{})),
+        },
+        .slot => |n| switch (dst) {
+            .reg => |d| try code.append(allocator, encode.ldlAt(@intCast(d), @intCast(n * Route.slot_bytes), ty, .{})),
+            .slot => return error.Unsupported,
+        },
+    }
+}
+
+/// Store a value that starts life in a spill slot. Its defining instruction wrote the scratch
+/// register, and this moves that result into the slot before anything reuses the register.
+fn storeFirstSlot(allocator: std.mem.Allocator, func: *const Function, code: *std.ArrayList(Inst), route: *const Route, v: ?Value) Error!void {
+    const value = v orelse return;
+    const slot = route.first_slot.get(value) orelse return;
+    try emitLocMove(allocator, code, .{ .reg = graphics_pad_reg }, .{ .slot = slot }, isWidePtr(func, value));
+}
+
+/// Emit the moves the allocator ordered for the edge from block `bi` to `target`. They hold the
+/// block parameter copies and every other location change the edge needs.
+fn emitRoutedMoves(allocator: std.mem.Allocator, func: *const Function, code: *std.ArrayList(Inst), route: *const Route, bi: usize, target: Block) Error!void {
+    for (route.edge_moves) |em| {
+        if (@backingInt(em.pred) != bi or em.succ != target) continue;
+        for (em.moves) |m| try emitLocMove(allocator, code, m.src, m.dst, isWidePtr(func, m.value));
+    }
+}
+
+/// Emit every spill, reload and register copy the allocator placed at or before `pos`, then
+/// move each split value to the location it holds from there on.
+fn replayRoute(allocator: std.mem.Allocator, func: *const Function, route: *Route, loc: *std.AutoHashMapUnmanaged(Value, Loc), code: *std.ArrayList(Inst), pos: u32) Error!void {
+    while (route.action_next < route.actions.len and route.actions[route.action_next].at <= pos) : (route.action_next += 1) {
+        const a = route.actions[route.action_next];
+        try emitLocMove(allocator, code, a.src, a.dst, isWidePtr(func, a.value));
+    }
+    while (route.change_next < route.changes.len and route.changes[route.change_next].at <= pos) : (route.change_next += 1) {
+        const c = route.changes[route.change_next];
+        try loc.put(allocator, c.value, c.loc);
+    }
 }
 
 /// One register-to-register copy on a control-flow edge.
@@ -4874,7 +4863,7 @@ const EdgeMove = struct { dst: u8, src: u8 };
 /// that, and `emitParallelCopy` is what makes the emitted order behave as if they happened
 /// at once.
 ///
-/// A 64-BIT ADDRESS MOVES AS A PAIR. `assignLocs` gives a global, constant or private
+/// A 64-BIT ADDRESS MOVES AS A PAIR. `assignLocsWimmer` gives a global, constant or private
 /// pointer an aligned register pair, so a single copy of the low half left the high half of
 /// the target parameter holding whatever the allocator last put there, and every access
 /// through that parameter addressed another place.
@@ -4882,7 +4871,8 @@ const EdgeMove = struct { dst: u8, src: u8 };
 /// A BOOLEAN LIVES IN A PREDICATE, not a GPR. There is no spare predicate to break a cycle
 /// with: the allocator hands out P0..P5 and P6 is the carry scratch. An edge that passes
 /// one is refused, which is what `gprOf` would otherwise reach an `unreachable` on.
-fn emitMoves(allocator: std.mem.Allocator, func: *const Function, stage: Stage, loc: *std.AutoHashMapUnmanaged(Value, Loc), code: *std.ArrayList(Inst), jump: ir.function.Jump) Error!void {
+fn emitMoves(allocator: std.mem.Allocator, func: *const Function, stage: Stage, loc: *std.AutoHashMapUnmanaged(Value, Loc), code: *std.ArrayList(Inst), route: *const Route, bi: usize, jump: ir.function.Jump) Error!void {
+    if (route.active) return emitRoutedMoves(allocator, func, code, route, bi, jump.target);
     const args = func.blockArgs(jump);
     const params = func.blockParams(jump.target);
     if (args.len != params.len) return error.Unsupported;
@@ -4935,7 +4925,7 @@ fn readByAnotherMove(moves: []const EdgeMove, skip: usize, reg: u8) bool {
 /// to its end before the loop stalls again. The last move of that chain is the one that
 /// reads the scratch.
 ///
-/// `r_scratch` is the parking register. The prologue owns it and `assignLocs` gives it to no
+/// `r_scratch` is the parking register. The prologue owns it and `assignLocsWimmer` gives it to no
 /// value, so parking there destroys nothing.
 fn emitParallelCopy(allocator: std.mem.Allocator, code: *std.ArrayList(Inst), moves: *std.ArrayList(EdgeMove), scratch: u8) Error!void {
     // Each turn either emits a move or breaks a cycle, and a broken cycle lets at least one
@@ -4967,27 +4957,6 @@ fn emitParallelCopy(allocator: std.mem.Allocator, code: *std.ArrayList(Inst), mo
 }
 
 // Liveness (for the allocator).
-
-fn markUse(last_use: []u32, v: Value, pos: u32) void {
-    if (pos > last_use[@backingInt(v)]) last_use[@backingInt(v)] = pos;
-}
-
-const UseMarker = struct {
-    last_use: []u32,
-    pos: u32,
-
-    fn use(self: UseMarker, v: Value) void {
-        markUse(self.last_use, v, self.pos);
-    }
-};
-
-fn forEachUse(func: *const Function, inst: ir.function.Inst, last_use: []u32, pos: u32) void {
-    visitUses(func, inst, UseMarker{ .last_use = last_use, .pos = pos });
-}
-
-fn forEachTermUse(func: *const Function, term: Terminator, last_use: []u32, pos: u32) void {
-    visitTermUses(func, term, UseMarker{ .last_use = last_use, .pos = pos });
-}
 
 /// Records which values a block reads that another block defines.
 const OtherBlockUses = struct {
@@ -5311,83 +5280,6 @@ fn markUsedTermBitset(func: *const Function, term: Terminator, row: []bool) void
     switch (term) {
         .ret => |r| for (r.slice()) |vv| setUsed(row, vv),
         .jump => |j| for (func.blockArgs(j)) |a| setUsed(row, a),
-    }
-}
-
-/// Backward liveness dataflow. Extends `last_use[v]` to the end of every block
-/// where `v` is live-out, so a value live across a loop keeps its register.
-fn extendLiveRanges(allocator: std.mem.Allocator, func: *const Function, last_use: []u32, block_end: []const u32) Error!void {
-    const nblocks = func.blockCount();
-    const nval = func.valueCount();
-    if (nblocks == 0 or nval == 0) return;
-
-    var succ = try allocator.alloc(std.ArrayList(u32), nblocks);
-    defer {
-        for (succ) |*s| s.deinit(allocator);
-        allocator.free(succ);
-    }
-    for (succ) |*s| s.* = .empty;
-    const defined = try allocator.alloc(bool, nblocks * nval);
-    defer allocator.free(defined);
-    const used = try allocator.alloc(bool, nblocks * nval);
-    defer allocator.free(used);
-    @memset(defined, false);
-    @memset(used, false);
-
-    for (0..nblocks) |bi| {
-        const block: Block = @fromBackingInt(@intCast(bi));
-        const row = used[bi * nval ..][0..nval];
-        for (func.blockParams(block)) |p| defined[bi * nval + @backingInt(p)] = true;
-        for (func.blockInsts(block)) |inst| {
-            markUsedBitset(func, inst, row);
-            if (func.instResult(inst)) |r| defined[bi * nval + @backingInt(r)] = true;
-            if (func.opcode(inst) == .@"if") {
-                const cf = func.opcode(inst).@"if";
-                try succ[bi].append(allocator, @backingInt(cf.then.target));
-                try succ[bi].append(allocator, @backingInt(cf.@"else".target));
-            }
-        }
-        if (func.terminator(block)) |term| {
-            markUsedTermBitset(func, term, row);
-            if (term == .jump) try succ[bi].append(allocator, @backingInt(term.jump.target));
-        }
-    }
-
-    const live_in = try allocator.alloc(bool, nblocks * nval);
-    defer allocator.free(live_in);
-    const live_out = try allocator.alloc(bool, nblocks * nval);
-    defer allocator.free(live_out);
-    @memset(live_in, false);
-    @memset(live_out, false);
-
-    var changed = true;
-    while (changed) {
-        changed = false;
-        var b: usize = nblocks;
-        while (b > 0) {
-            b -= 1;
-            for (succ[b].items) |s| {
-                for (0..nval) |v| {
-                    if (live_in[@as(usize, s) * nval + v] and !live_out[b * nval + v]) {
-                        live_out[b * nval + v] = true;
-                        changed = true;
-                    }
-                }
-            }
-            for (0..nval) |v| {
-                const new_in = (used[b * nval + v] or live_out[b * nval + v]) and !defined[b * nval + v];
-                if (new_in and !live_in[b * nval + v]) {
-                    live_in[b * nval + v] = true;
-                    changed = true;
-                }
-            }
-        }
-    }
-
-    for (0..nblocks) |b| {
-        for (0..nval) |v| {
-            if (live_out[b * nval + v] and block_end[b] > last_use[v]) last_use[v] = block_end[b];
-        }
     }
 }
 
@@ -6967,7 +6859,7 @@ test "REPRO: a derivative SHFL's source varying register is not clobbered before
     // by register number, not as a tracked SSA use, so the linear-scan
     // allocator did not see that use. It freed and reused the varying
     // register for a later value, the shader's `*32` immediate, before the
-    // SHFL read it, so the SHFL then shuffled garbage. assignLocs now
+    // SHFL read it, so the SHFL then shuffled garbage. The allocator now
     // extends every fragment input-attribute param's live range to the
     // last grad_buf load. This asserts the SHFL's source register is
     // written by an IPA and by nothing else between that IPA and the SHFL.
@@ -8586,7 +8478,7 @@ fn gprOfTest(func: *const Function, v: Value) u8 {
     // An empty fold: the atomic kernels this helper serves contain no multiply-add, so
     // nothing here changes when contraction is on.
     const fma = FmaFold{};
-    assignLocsWimmer(std.testing.allocator, func, .compute, &locs, &max_reg, &fma) catch unreachable;
+    assignLocsWimmer(std.testing.allocator, func, .compute, &locs, &max_reg, &fma, null) catch unreachable;
     return gprOf(locs, v);
 }
 
@@ -8609,7 +8501,7 @@ fn gprOfCompiled(func: *Function, v: Value, options: Options) u8 {
     defer fma.deinit(allocator);
     scanFma(allocator, func, options, &fma) catch unreachable;
     var max_reg: u8 = r_outptr + 1;
-    assignLocsWimmer(allocator, func, .compute, &locs, &max_reg, &fma) catch unreachable;
+    assignLocsWimmer(allocator, func, .compute, &locs, &max_reg, &fma, null) catch unreachable;
     return gprOf(locs, v);
 }
 
@@ -9200,9 +9092,9 @@ fn buildCarriedLoop(func: *Function, carried: usize) Error!void {
     func.setTerminator(done, .{ .ret = ir.function.Ret.one(s) });
 }
 
-/// Run the pre-passes `compileShaderOpts` runs, then the named allocator, and give back the
+/// Run the pre-passes `compileShaderOpts` runs, then the compute allocator, and give back the
 /// locations. The pre-passes are idempotent, so this reproduces what a compile decided.
-fn locsUnder(allocator: std.mem.Allocator, func: *Function, use_wimmer: bool, locs: *std.AutoHashMapUnmanaged(Value, Loc)) !void {
+fn locsUnder(allocator: std.mem.Allocator, func: *Function, locs: *std.AutoHashMapUnmanaged(Value, Loc)) !void {
     foldConstantsToImm(func);
     var disp = DispFold{};
     defer disp.deinit(allocator);
@@ -9211,40 +9103,27 @@ fn locsUnder(allocator: std.mem.Allocator, func: *Function, use_wimmer: bool, lo
     defer fma.deinit(allocator);
     try scanFma(allocator, func, .{}, &fma);
     var max_reg: u8 = r_outptr + 1;
-    if (use_wimmer) {
-        try assignLocsWimmer(allocator, func, .compute, locs, &max_reg, &fma);
-    } else {
-        try assignLocs(allocator, func, .compute, locs, &max_reg, &fma);
-    }
+    try assignLocsWimmer(allocator, func, .compute, locs, &max_reg, &fma, null);
 }
 
-test "the shared allocator coalesces loop edge copies the old linear scan emitted" {
-    // THE REASON THE COMPUTE PATH MOVED. `assignLocs` gives a block parameter a fresh register
-    // and never looks at the argument that feeds it, so every carried value costs one copy on
-    // every edge. The shared allocator hints the parameter onto the argument's register where
-    // they do not interfere. The comparison is over the SAME IR under both allocators, so the
-    // only difference is the allocation.
+test "the shared allocator coalesces loop edge copies" {
+    // A block parameter that gets a fresh register costs one copy per carried value on every
+    // edge. The shared allocator hints the parameter onto the argument's register where they do
+    // not interfere, which makes the entry and exit edges free.
     const allocator = testing.allocator;
     for ([_]usize{ 2, 3, 4 }) |carried| {
         var func = Function.init(allocator);
         defer func.deinit();
         try buildCarriedLoop(&func, carried);
 
-        var old_locs: std.AutoHashMapUnmanaged(Value, Loc) = .empty;
-        defer old_locs.deinit(allocator);
-        try locsUnder(allocator, &func, false, &old_locs);
-        const old_copies = edgeCopyCount(&func, old_locs);
+        var locs: std.AutoHashMapUnmanaged(Value, Loc) = .empty;
+        defer locs.deinit(allocator);
+        try locsUnder(allocator, &func, &locs);
+        const copies = edgeCopyCount(&func, locs);
 
-        var new_locs: std.AutoHashMapUnmanaged(Value, Loc) = .empty;
-        defer new_locs.deinit(allocator);
-        try locsUnder(allocator, &func, true, &new_locs);
-        const new_copies = edgeCopyCount(&func, new_locs);
-
-        try testing.expect(new_copies < old_copies);
-        // The entry and exit edges coalesce completely: what is left is the back edge, whose
-        // arguments are defined AFTER the parameters they feed, so each chain ends in whatever
-        // register its last instruction took. See the section comment on `assignLocsWimmer`.
-        try testing.expect(new_copies <= carried + 1);
+        // What is left is the back edge, whose arguments are defined AFTER the parameters they
+        // feed, so each chain ends in whatever register its last instruction took.
+        try testing.expect(copies <= carried + 1);
     }
 }
 
@@ -9289,7 +9168,7 @@ test "a contracted multiply-add keeps its own sources alive across the suppresse
 
     var locs: std.AutoHashMapUnmanaged(Value, Loc) = .empty;
     defer locs.deinit(allocator);
-    try locsUnder(allocator, &func, true, &locs);
+    try locsUnder(allocator, &func, &locs);
 
     // The two multiply sources must not share a register with the value defined between the
     // multiply and the add.
@@ -9297,10 +9176,9 @@ test "a contracted multiply-add keeps its own sources alive across the suppresse
     try testing.expect(gprOf(locs, y) != gprOf(locs, spacer));
 }
 
-test "a graphics stage is refused by the shared allocator, and compute is not" {
-    // A fragment colour output and a derivative SHFL read registers that are not SSA uses, and
-    // no interval over the IR expresses that, so a shader stays on `assignLocs`. The refusal is
-    // the guard, and the compute case is the control that proves the refusal is not universal.
+test "a route goes with a graphics stage and a compute kernel takes none" {
+    // A compute kernel keeps one register per value, so it gets no route. A graphics stage
+    // needs one to replay a split. Each mismatch is refused, and the matching cases work.
     const allocator = testing.allocator;
     var func = Function.init(allocator);
     defer func.deinit();
@@ -9315,12 +9193,20 @@ test "a graphics stage is refused by the shared allocator, and compute is not" {
         var locs: std.AutoHashMapUnmanaged(Value, Loc) = .empty;
         defer locs.deinit(allocator);
         var max_reg: u8 = r_outptr + 1;
-        try testing.expectError(error.Unsupported, assignLocsWimmer(allocator, &func, stage, &locs, &max_reg, &fma));
+        try testing.expectError(error.Unsupported, assignLocsWimmer(allocator, &func, stage, &locs, &max_reg, &fma, null));
+        var route = Route{};
+        defer route.deinit(allocator);
+        try assignLocsWimmer(allocator, &func, stage, &locs, &max_reg, &fma, &route);
+        try testing.expect(locs.count() > 0);
+        try testing.expect(!route.active);
     }
     var locs: std.AutoHashMapUnmanaged(Value, Loc) = .empty;
     defer locs.deinit(allocator);
     var max_reg: u8 = r_outptr + 1;
-    try assignLocsWimmer(allocator, &func, .compute, &locs, &max_reg, &fma);
+    var route = Route{};
+    defer route.deinit(allocator);
+    try testing.expectError(error.Unsupported, assignLocsWimmer(allocator, &func, .compute, &locs, &max_reg, &fma, &route));
+    try assignLocsWimmer(allocator, &func, .compute, &locs, &max_reg, &fma, null);
     try testing.expect(locs.count() > 0);
 }
 
@@ -9355,7 +9241,7 @@ test "every allocation shape this emitter cannot realize is refused, not emitted
         var locs: std.AutoHashMapUnmanaged(Value, Loc) = .empty;
         defer locs.deinit(allocator);
         var max_reg: u8 = r_outptr + 1;
-        try testing.expectError(error.Unsupported, wimmerLocsFrom(allocator, &func, &result, &locs, &max_reg));
+        try testing.expectError(error.Unsupported, wimmerLocsFrom(allocator, &func, &result, &locs, &max_reg, null));
     }
     // A value in a spill slot.
     {
@@ -9364,7 +9250,7 @@ test "every allocation shape this emitter cannot realize is refused, not emitted
         var locs: std.AutoHashMapUnmanaged(Value, Loc) = .empty;
         defer locs.deinit(allocator);
         var max_reg: u8 = r_outptr + 1;
-        try testing.expectError(error.Unsupported, wimmerLocsFrom(allocator, &func, &result, &locs, &max_reg));
+        try testing.expectError(error.Unsupported, wimmerLocsFrom(allocator, &func, &result, &locs, &max_reg, null));
     }
     // An intra-block spill, reload or move.
     {
@@ -9375,7 +9261,7 @@ test "every allocation shape this emitter cannot realize is refused, not emitted
         var locs: std.AutoHashMapUnmanaged(Value, Loc) = .empty;
         defer locs.deinit(allocator);
         var max_reg: u8 = r_outptr + 1;
-        try testing.expectError(error.Unsupported, wimmerLocsFrom(allocator, &func, &result, &locs, &max_reg));
+        try testing.expectError(error.Unsupported, wimmerLocsFrom(allocator, &func, &result, &locs, &max_reg, null));
     }
     // A location that changes across a control-flow edge.
     {
@@ -9385,7 +9271,7 @@ test "every allocation shape this emitter cannot realize is refused, not emitted
         var locs: std.AutoHashMapUnmanaged(Value, Loc) = .empty;
         defer locs.deinit(allocator);
         var max_reg: u8 = r_outptr + 1;
-        try testing.expectError(error.Unsupported, wimmerLocsFrom(allocator, &func, &result, &locs, &max_reg));
+        try testing.expectError(error.Unsupported, wimmerLocsFrom(allocator, &func, &result, &locs, &max_reg, null));
     }
     // A PREDICATE move: the predicate class scratch is the 64-bit-add carry predicate, so a
     // routed predicate move would destroy a carry. See `wimmer_pred_scratch`.
@@ -9399,7 +9285,7 @@ test "every allocation shape this emitter cannot realize is refused, not emitted
         var locs: std.AutoHashMapUnmanaged(Value, Loc) = .empty;
         defer locs.deinit(allocator);
         var max_reg: u8 = r_outptr + 1;
-        try testing.expectError(error.Unsupported, wimmerLocsFrom(allocator, &func, &result, &locs, &max_reg));
+        try testing.expectError(error.Unsupported, wimmerLocsFrom(allocator, &func, &result, &locs, &max_reg, null));
     }
     // The control: one register segment, which the emitter CAN realize.
     {
@@ -9408,7 +9294,7 @@ test "every allocation shape this emitter cannot realize is refused, not emitted
         var locs: std.AutoHashMapUnmanaged(Value, Loc) = .empty;
         defer locs.deinit(allocator);
         var max_reg: u8 = r_outptr + 1;
-        try wimmerLocsFrom(allocator, &func, &result, &locs, &max_reg);
+        try wimmerLocsFrom(allocator, &func, &result, &locs, &max_reg, null);
         try testing.expectEqual(@as(u8, 4), gprOf(locs, v));
         try testing.expectEqual(@as(u8, 4), max_reg);
     }
@@ -9434,7 +9320,7 @@ test "a 64-bit address takes an even-aligned pair, and two of them never overlap
 
     var locs: std.AutoHashMapUnmanaged(Value, Loc) = .empty;
     defer locs.deinit(allocator);
-    try locsUnder(allocator, &func, true, &locs);
+    try locsUnder(allocator, &func, &locs);
 
     const regs = [_]u8{ gprOf(locs, p0), gprOf(locs, p1), gprOf(locs, p2) };
     for (regs) |r| {
@@ -9592,7 +9478,7 @@ test "a fragment shader never writes onto a delivered attribute register, a vert
     // A vertex shader IS exposed, and this pins that rather than hiding it. ALD delivers its
     // inputs as asynchronously as IPA does, so the same argument applies, but closing it made
     // a prism horse scene four times worse by 16.8 sigma at an identical instruction and
-    // register count. See the live-range rule in `assignLocs` for why that trade goes this way.
+    // register count. See the live-range rule in `collectKeepAlive` for why that trade goes this way.
     // If this count ever reaches zero on its own, the exposure is gone and that comment is stale.
     const allocator = testing.allocator;
     for ([_]Stage{ .vertex, .fragment }) |stage| {
@@ -9907,4 +9793,310 @@ test "graphics: a load whose uniform block is written keeps its place" {
     try testing.expect(func.opcode(insts[0]) == .load);
     try testing.expect(func.opcode(insts[1]) == .store);
     try testing.expect(func.opcode(insts[2]) == .load);
+}
+
+/// A graphics shader that defines `count` values from one varying and then sums them in
+/// reverse, so every one of them is live at the same point.
+fn buildPressureShader(func: *Function, stage: Stage, count: usize) !void {
+    const f32_t = try func.types.intern(.{ .float = .f32 });
+    const i32_t = try func.types.intern(.{ .int = .{ .signedness = .signed, .bits = 32 } });
+    const b = try func.appendBlock();
+    const in = try func.appendBlockParam(b, f32_t);
+    try func.addAttr(.{ .value = in }, .{ .custom = .{ .namespace = "vulcan.gpu", .key = "attr", .value = .{ .int = encode.ATTR_GENERIC0 } } });
+    const values = try std.testing.allocator.alloc(Value, count);
+    defer std.testing.allocator.free(values);
+    for (values, 0..) |*v, i| {
+        const k = try func.appendInst(b, f32_t, .{ .fconst = @floatFromInt(i + 1) });
+        v.* = try func.appendInst(b, f32_t, .{ .arith = .{ .op = .add, .lhs = in, .rhs = k } });
+    }
+    var sum = values[count - 1];
+    var i = count - 1;
+    while (i > 0) {
+        i -= 1;
+        sum = try func.appendInst(b, f32_t, .{ .arith = .{ .op = .add, .lhs = sum, .rhs = values[i] } });
+    }
+    const slot = try func.appendInst(b, i32_t, .{ .iconst = 0 });
+    const key = if (stage == .fragment) "color_out" else "out_attr";
+    const val: i64 = if (stage == .fragment) 0 else encode.ATTR_POSITION;
+    try func.addAttr(.{ .value = slot }, .{ .custom = .{ .namespace = "vulcan.gpu", .key = key, .value = .{ .int = val } } });
+    try func.appendStore(b, sum, slot);
+    func.setTerminator(b, .{ .ret = ir.function.Ret.none() });
+}
+
+fn countOpcode(kernel: *const Kernel, opcode: u32) usize {
+    var n: usize = 0;
+    for (0..kernel.code.len / 4) |index| {
+        if (opAt(kernel.code, index) == opcode) n += 1;
+    }
+    return n;
+}
+
+test "graphics: a shader with more live values than registers fails without a spill and compiles with one" {
+    const allocator = testing.allocator;
+    for ([_]Stage{ .vertex, .fragment }) |stage| {
+        var func = Function.init(allocator);
+        defer func.deinit();
+        try buildPressureShader(&func, stage, 300);
+
+        try testing.expectError(error.Unsupported, compileShaderOpts(allocator, &func, stage, nvidia_abi, .{}));
+
+        var kernel = try compileShaderOpts(allocator, &func, stage, nvidia_abi, .{ .spill_to_local = true });
+        defer kernel.deinit(allocator);
+        try testing.expect(kernel.reg_count <= 255);
+        try testing.expect(kernel.launch.local_bytes > 0);
+        try testing.expect(countOpcode(&kernel, encode.STL_OPCODE) > 0);
+        try testing.expect(countOpcode(&kernel, encode.LDL_OPCODE) > 0);
+        // Every reload has a store behind it, and the scheduler still sees clean code.
+        try testing.expect(countOpcode(&kernel, encode.STL_OPCODE) >= countOpcode(&kernel, encode.LDL_OPCODE) / 2);
+        try testing.expectEqual(@as(usize, 0), schedule.countPhantomR0(@ptrCast(kernel.code)));
+        try testing.expectEqual(@as(?schedule.StallShortfall, null), schedule.findStallShortfall(@ptrCast(kernel.code)));
+        try testing.expectEqual(@as(usize, 0), schedule.countSelfWaits(@ptrCast(kernel.code)));
+    }
+}
+
+test "graphics: a shader that fits its registers spills nothing" {
+    const allocator = testing.allocator;
+    for ([_]Stage{ .vertex, .fragment }) |stage| {
+        var func = Function.init(allocator);
+        defer func.deinit();
+        try buildPressureShader(&func, stage, 60);
+
+        var kernel = try compileShaderOpts(allocator, &func, stage, nvidia_abi, .{ .spill_to_local = true });
+        defer kernel.deinit(allocator);
+        try testing.expectEqual(@as(u32, 0), kernel.launch.local_bytes);
+        try testing.expectEqual(@as(usize, 0), countOpcode(&kernel, encode.STL_OPCODE));
+        try testing.expectEqual(@as(usize, 0), countOpcode(&kernel, encode.LDL_OPCODE));
+        // 60 live values and the three reserved low registers fit well under the hardware limit.
+        try testing.expect(kernel.reg_count >= 64 and kernel.reg_count <= 80);
+    }
+}
+
+test "graphics: no value takes a register the prologue or the ROP owns" {
+    const allocator = testing.allocator;
+    var func = Function.init(allocator);
+    defer func.deinit();
+    try buildPressureShader(&func, .fragment, 120);
+    // A second render target and a depth output reserve R4..R7 and the depth register.
+    const i32_t = try func.types.intern(.{ .int = .{ .signedness = .signed, .bits = 32 } });
+    const f32_t = try func.types.intern(.{ .float = .f32 });
+    const entry: Block = @fromBackingInt(@intCast(0));
+    const mrt = try func.appendInst(entry, i32_t, .{ .iconst = 4 });
+    try func.addAttr(.{ .value = mrt }, .{ .custom = .{ .namespace = "vulcan.gpu", .key = "color_out", .value = .{ .int = 4 } } });
+    const zero = try func.appendInst(entry, f32_t, .{ .fconst = 0.0 });
+    try func.appendStore(entry, zero, mrt);
+
+    var fma = FmaFold{};
+    defer fma.deinit(allocator);
+    var locs: std.AutoHashMapUnmanaged(Value, Loc) = .empty;
+    defer locs.deinit(allocator);
+    var route = Route{};
+    defer route.deinit(allocator);
+    var max_reg: u8 = r_outptr + 1;
+    try assignLocsWimmer(allocator, &func, .fragment, &locs, &max_reg, &fma, &route);
+    try testing.expectEqual(@as(u8, 2), colorTargetCount(&func));
+    var it = locs.iterator();
+    while (it.next()) |e| switch (e.value_ptr.*) {
+        .gpr => |r| {
+            try testing.expect(r >= 8);
+            try testing.expect(r != graphics_pad_reg and r != graphics_memory_scratch_reg);
+            try testing.expect(r <= route.top);
+        },
+        .pred => {},
+    };
+}
+
+test "graphics: a dead varying keeps its register to the end of the shader" {
+    const allocator = testing.allocator;
+    var func = Function.init(allocator);
+    defer func.deinit();
+    const f32_t = try func.types.intern(.{ .float = .f32 });
+    const i32_t = try func.types.intern(.{ .int = .{ .signedness = .signed, .bits = 32 } });
+    const b = try func.appendBlock();
+    const dead = try func.appendBlockParam(b, f32_t);
+    const live = try func.appendBlockParam(b, f32_t);
+    try func.addAttr(.{ .value = dead }, .{ .custom = .{ .namespace = "vulcan.gpu", .key = "attr", .value = .{ .int = encode.ATTR_GENERIC0 } } });
+    try func.addAttr(.{ .value = live }, .{ .custom = .{ .namespace = "vulcan.gpu", .key = "attr", .value = .{ .int = encode.ATTR_GENERIC0 + 16 } } });
+    var acc = live;
+    var temps: [8]Value = undefined;
+    for (&temps) |*t| {
+        acc = try func.appendInst(b, f32_t, .{ .arith = .{ .op = .mul, .lhs = acc, .rhs = acc } });
+        t.* = acc;
+    }
+    const slot = try func.appendInst(b, i32_t, .{ .iconst = 0 });
+    try func.addAttr(.{ .value = slot }, .{ .custom = .{ .namespace = "vulcan.gpu", .key = "color_out", .value = .{ .int = 0 } } });
+    try func.appendStore(b, acc, slot);
+    func.setTerminator(b, .{ .ret = ir.function.Ret.none() });
+
+    var fma = FmaFold{};
+    defer fma.deinit(allocator);
+    var locs: std.AutoHashMapUnmanaged(Value, Loc) = .empty;
+    defer locs.deinit(allocator);
+    var route = Route{};
+    defer route.deinit(allocator);
+    var max_reg: u8 = r_outptr + 1;
+    try assignLocsWimmer(allocator, &func, .fragment, &locs, &max_reg, &fma, &route);
+    for (temps) |t| try testing.expect(gprOf(locs, t) != gprOf(locs, dead));
+    try testing.expect(gprOf(locs, acc) != gprOf(locs, dead));
+
+    // A vertex shader has no such rule, so its dead input may be overwritten.
+    var vlocs: std.AutoHashMapUnmanaged(Value, Loc) = .empty;
+    defer vlocs.deinit(allocator);
+    var vroute = Route{};
+    defer vroute.deinit(allocator);
+    var vmax: u8 = r_outptr + 1;
+    try assignLocsWimmer(allocator, &func, .vertex, &vlocs, &vmax, &fma, &vroute);
+    var reused = false;
+    for (temps) |t| reused = reused or gprOf(vlocs, t) == gprOf(vlocs, dead);
+    try testing.expect(reused);
+}
+
+test "graphics: a route replays a copy, a spill and a reload in order" {
+    const allocator = testing.allocator;
+    var func = Function.init(allocator);
+    defer func.deinit();
+    const f32_t = try func.types.intern(.{ .float = .f32 });
+    const ptr_t = try func.types.ptrGlobal();
+    const b = try func.appendBlock();
+    const v = try func.appendBlockParam(b, f32_t);
+    const p = try func.appendBlockParam(b, ptr_t);
+    func.setTerminator(b, .{ .ret = ir.function.Ret.none() });
+
+    var locs: std.AutoHashMapUnmanaged(Value, Loc) = .empty;
+    defer locs.deinit(allocator);
+    try locs.put(allocator, v, .{ .gpr = 10 });
+    var route = Route{};
+    defer route.deinit(allocator);
+    route.actions = try allocator.dupe(wimmer.Action, &.{
+        .{ .at = 3, .kind = .move, .class = gpr_class, .src = .{ .reg = 10 }, .dst = .{ .reg = 12 }, .value = v },
+        .{ .at = 5, .kind = .store, .class = gpr_class, .src = .{ .reg = 12 }, .dst = .{ .slot = 1 }, .value = v },
+        .{ .at = 7, .kind = .reload, .class = gpr_class, .src = .{ .slot = 1 }, .dst = .{ .reg = 14 }, .value = v },
+        .{ .at = 7, .kind = .move, .class = gpr_class, .src = .{ .reg = 4 }, .dst = .{ .reg = 6 }, .value = p },
+    });
+    route.changes = try allocator.dupe(Route.Change, &.{
+        .{ .at = 3, .value = v, .loc = .{ .gpr = 12 } },
+        .{ .at = 7, .value = v, .loc = .{ .gpr = 14 } },
+    });
+    route.active = true;
+
+    var code: std.ArrayList(Inst) = .empty;
+    defer code.deinit(allocator);
+    try replayRoute(allocator, &func, &route, &locs, &code, 2);
+    try testing.expectEqual(@as(usize, 0), code.items.len);
+    try testing.expectEqual(@as(u8, 10), gprOf(locs, v));
+
+    try replayRoute(allocator, &func, &route, &locs, &code, 6);
+    try testing.expectEqual(@as(usize, 2), code.items.len);
+    try testing.expectEqual(@as(u32, 0x202), opAt(@ptrCast(code.items), 0)); // MOV
+    try testing.expectEqual(encode.STL_OPCODE, opAt(@ptrCast(code.items), 1));
+    try testing.expectEqual(@as(u8, 12), gprOf(locs, v));
+
+    // A 64-bit address moves as a pair of copies.
+    try replayRoute(allocator, &func, &route, &locs, &code, 7);
+    try testing.expectEqual(@as(usize, 5), code.items.len);
+    try testing.expectEqual(encode.LDL_OPCODE, opAt(@ptrCast(code.items), 2));
+    try testing.expectEqual(@as(u32, 0x202), opAt(@ptrCast(code.items), 3));
+    try testing.expectEqual(@as(u32, 0x202), opAt(@ptrCast(code.items), 4));
+    try testing.expectEqual(@as(u8, 14), gprOf(locs, v));
+    try testing.expectEqual(route.actions.len, route.action_next);
+}
+
+test "graphics: a local spill slot takes eight bytes and a 64-bit store covers a pair" {
+    const allocator = testing.allocator;
+    var code: std.ArrayList(Inst) = .empty;
+    defer code.deinit(allocator);
+    try emitLocMove(allocator, &code, .{ .reg = 8 }, .{ .slot = 3 }, true);
+    try emitLocMove(allocator, &code, .{ .slot = 3 }, .{ .reg = 10 }, true);
+    try emitLocMove(allocator, &code, .{ .reg = 8 }, .{ .slot = 0 }, false);
+    try testing.expectEqual(@as(usize, 3), code.items.len);
+    const words: []const u32 = @ptrCast(code.items);
+    // The byte displacement sits in bits 40..63, the memory type in bits 73..75.
+    try testing.expectEqual(@as(u32, 24), words[1] >> 8);
+    try testing.expectEqual(@as(u32, 5), (words[2] >> 9) & 7); // b64
+    try testing.expectEqual(@as(u32, 24), words[5] >> 8);
+    try testing.expectEqual(@as(u32, 4), (words[10] >> 9) & 7); // b32
+    try testing.expectEqual(@as(u32, 0), words[9] >> 8);
+    try testing.expectError(error.Unsupported, emitLocMove(allocator, &code, .{ .slot = 1 }, .{ .slot = 2 }, false));
+}
+
+test "graphics: spilled values cross a branch and a merge" {
+    const allocator = testing.allocator;
+    var func = Function.init(allocator);
+    defer func.deinit();
+    const f32_t = try func.types.intern(.{ .float = .f32 });
+    const i32_t = try func.types.intern(.{ .int = .{ .signedness = .signed, .bits = 32 } });
+    const bool_t = try func.types.intern(.bool);
+    const entry = try func.appendBlock();
+    const then_b = try func.appendBlock();
+    const else_b = try func.appendBlock();
+    const merge = try func.appendBlock();
+    const in = try func.appendBlockParam(entry, f32_t);
+    try func.addAttr(.{ .value = in }, .{ .custom = .{ .namespace = "vulcan.gpu", .key = "attr", .value = .{ .int = encode.ATTR_GENERIC0 } } });
+    const a = try func.appendBlockParam(entry, i32_t);
+    const b = try func.appendBlockParam(entry, i32_t);
+    const count = 300;
+    var values: [count]Value = undefined;
+    for (&values, 0..) |*v, i| {
+        const k = try func.appendInst(entry, f32_t, .{ .fconst = @floatFromInt(i + 1) });
+        v.* = try func.appendInst(entry, f32_t, .{ .arith = .{ .op = .add, .lhs = in, .rhs = k } });
+    }
+    const c = try func.appendInst(entry, bool_t, .{ .icmp = .{ .op = .gt, .lhs = a, .rhs = b } });
+    try func.appendIf(entry, c, .{ .target = then_b, .args = &.{} }, .{ .target = else_b, .args = &.{} });
+    const t = try func.appendInst(then_b, f32_t, .{ .arith = .{ .op = .add, .lhs = values[0], .rhs = values[1] } });
+    func.setTerminator(then_b, .{ .jump = .{ .target = merge, .args = try func.internValues(&.{t}) } });
+    const e = try func.appendInst(else_b, f32_t, .{ .arith = .{ .op = .add, .lhs = values[2], .rhs = values[3] } });
+    func.setTerminator(else_b, .{ .jump = .{ .target = merge, .args = try func.internValues(&.{e}) } });
+    var sum = try func.appendBlockParam(merge, f32_t);
+    for (values) |v| sum = try func.appendInst(merge, f32_t, .{ .arith = .{ .op = .add, .lhs = sum, .rhs = v } });
+    const slot = try func.appendInst(merge, i32_t, .{ .iconst = 0 });
+    try func.addAttr(.{ .value = slot }, .{ .custom = .{ .namespace = "vulcan.gpu", .key = "color_out", .value = .{ .int = 0 } } });
+    try func.appendStore(merge, sum, slot);
+    func.setTerminator(merge, .{ .ret = ir.function.Ret.none() });
+
+    try testing.expectError(error.Unsupported, compileShaderOpts(allocator, &func, .fragment, nvidia_abi, .{}));
+
+    var kernel = try compileShaderOpts(allocator, &func, .fragment, nvidia_abi, .{ .spill_to_local = true });
+    defer kernel.deinit(allocator);
+    try testing.expect(kernel.reg_count <= 255);
+    try testing.expect(kernel.launch.local_bytes > 0);
+    try testing.expect(countOpcode(&kernel, encode.STL_OPCODE) > 0);
+    try testing.expect(countOpcode(&kernel, encode.LDL_OPCODE) > 0);
+    try testing.expectEqual(@as(usize, 0), schedule.countSelfWaits(@ptrCast(kernel.code)));
+    try testing.expectEqual(@as(?schedule.StallShortfall, null), schedule.findStallShortfall(@ptrCast(kernel.code)));
+}
+
+test "graphics: loads through a computed pointer reuse registers instead of walking up the file" {
+    // A vertex shader that pulls vec4s from a uniform block holds each loaded value for one store.
+    // A pipeline that gets raw SASS declares a default register count, and a shader that uses
+    // registers above it reads zero as a pointer and faults.
+    const allocator = testing.allocator;
+    for ([_]Stage{ .vertex, .fragment }) |stage| {
+        var func = Function.init(allocator);
+        defer func.deinit();
+        const f32_t = try func.types.intern(.{ .float = .f32 });
+        const i32_t = try func.types.intern(.{ .int = .{ .signedness = .signed, .bits = 32 } });
+        const ptr_t = try func.types.ptrGlobal();
+        const b = try func.appendBlock();
+        const ubo = try func.appendBlockParam(b, ptr_t);
+        const index = try func.appendBlockParam(b, i32_t);
+        try func.addAttr(.{ .value = index }, .{ .custom = .{ .namespace = "vulcan.gpu", .key = "attr", .value = .{ .int = encode.ATTR_GENERIC0 } } });
+        const row = try func.appendArithImm(b, i32_t, .mul, index, 16);
+        var loaded: [20]Value = undefined;
+        for (&loaded, 0..) |*v, i| {
+            const off = try func.appendArithImm(b, i32_t, .add, row, @intCast(i * 4));
+            const addr = try func.appendInst(b, ptr_t, .{ .arith = .{ .op = .add, .lhs = ubo, .rhs = off } });
+            v.* = try func.appendInst(b, f32_t, .{ .load = .{ .ptr = addr } });
+        }
+        var sum = loaded[0];
+        for (loaded[1..]) |v| sum = try func.appendInst(b, f32_t, .{ .arith = .{ .op = .add, .lhs = sum, .rhs = v } });
+        const slot = try func.appendInst(b, i32_t, .{ .iconst = 0 });
+        const key = if (stage == .fragment) "color_out" else "out_attr";
+        const val: i64 = if (stage == .fragment) 0 else encode.ATTR_GENERIC0;
+        try func.addAttr(.{ .value = slot }, .{ .custom = .{ .namespace = "vulcan.gpu", .key = key, .value = .{ .int = val } } });
+        try func.appendStore(b, sum, slot);
+        func.setTerminator(b, .{ .ret = ir.function.Ret.none() });
+
+        var kernel = try compileShader(allocator, &func, stage, nvidia_abi);
+        defer kernel.deinit(allocator);
+        try testing.expect(kernel.reg_count <= 64);
+    }
 }

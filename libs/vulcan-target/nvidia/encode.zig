@@ -1077,6 +1077,27 @@ pub fn stsU32(addr: u8, data: u8, c: Control) Inst {
     return sts(addr, data, .b32, c);
 }
 
+/// The per-thread local memory load and store opcodes.
+pub const LDL_OPCODE: u32 = 0x983;
+pub const STL_OPCODE: u32 = 0x987;
+
+/// `LDL dst, [RZ + offset]`: load `ty` from the thread's local memory at a constant byte
+/// offset. NAK `sm70_encode.rs` encodes the local space like the shared space with its own
+/// opcode, and this follows that. No hardware has run it.
+pub fn ldlAt(dst: u8, offset: i32, ty: MemType, c: Control) Inst {
+    var w = ldsAt(dst, RZ, offset, ty, c);
+    setBits(&w, 0, 12, LDL_OPCODE);
+    return w;
+}
+
+/// `STL [RZ + offset], data`: store `ty` from the GPR block that starts at `data` to the
+/// thread's local memory at a constant byte offset. See `ldlAt`.
+pub fn stlAt(data: u8, offset: i32, ty: MemType, c: Control) Inst {
+    var w = stsAt(RZ, data, offset, ty, c);
+    setBits(&w, 0, 12, STL_OPCODE);
+    return w;
+}
+
 // Atomic read-modify-write. An atomic reads a memory location, combines it with
 // a data operand and writes the result back. No other thread can see the
 // location between that read and that write.
