@@ -62,7 +62,14 @@ const ShaderBlockCtx = struct {
     f32_ty: u32 = 0,
     uniform_base: usize = 0,
     uniform_count: u32 = 0,
+    /// Block member index of each uniform parameter, in parameter order.
+    uniform_members: []const u32 = &.{},
 };
+
+/// A run of floats in the push-constant block that the shader reads with a runtime index
+/// (`uniform.load.<n>` calls, n counting the runs in order). The run is one `float[N]`
+/// member and has no entry parameters.
+pub const DynUniform = struct { offset_floats: u32, floats: u32 };
 
 /// Which pipeline stage a shader entry point drives.
 pub const Stage = enum { fragment, vertex, compute };
@@ -91,6 +98,9 @@ pub const ShaderInfo = struct {
     /// Number of scalarized (float) uniform components, placed in a push-constant block.
     /// These follow the inputs in the parameter list.
     uniform_count: u32 = 0,
+    /// Runs of the uniform floats that have no parameters and are read with `uniform.load.<n>`
+    /// calls instead. Ascending by offset, inside `uniform_count`.
+    dyn_uniforms: []const DynUniform = &.{},
     /// Number of `sampler2D` descriptors (UniformConstant sampled-image variables), bound
     /// at descriptor set 0, bindings 0..sampler_count.
     sampler_count: u32 = 0,
@@ -157,6 +167,11 @@ const Emitter = struct {
     /// Parallel to sampler_vars: the raw OpTypeImage id per sampler (the OpImage result type for
     /// texelFetch, which operates on an image not a sampled-image).
     sampler_image_tys: []u32 = &.{},
+    /// Push-constant block variable, float pointer type and member index of each dynamic run,
+    /// for `uniform.load.<n>` calls. Empty when the shader has no dynamic run.
+    dyn_pc_var: u32 = 0,
+    dyn_pc_float_ptr: u32 = 0,
+    dyn_pc_members: []u32 = &.{},
     value_ids: []u32,
 
     fn init(allocator: std.mem.Allocator, func: *const Function) Error!Emitter {
@@ -177,6 +192,7 @@ const Emitter = struct {
         self.ptr_cache.deinit(self.allocator);
         self.vec_cache.deinit(self.allocator);
         self.int_consts.deinit(self.allocator);
+        if (self.dyn_pc_members.len > 0) self.allocator.free(self.dyn_pc_members);
         if (self.sampler_vars.len > 0) self.allocator.free(self.sampler_vars);
         if (self.sampler_sampled_tys.len > 0) self.allocator.free(self.sampler_sampled_tys);
         if (self.sampler_image_tys.len > 0) self.allocator.free(self.sampler_image_tys);
@@ -420,11 +436,26 @@ const Emitter = struct {
         }
     }
 
+    /// The type of the first float value in the function, or null when it has none.
+    fn firstFloatType(self: *Emitter) ?Type {
+        for (0..self.func.blockCount()) |bi| {
+            const block: Block = @fromBackingInt(@intCast(bi));
+            for (self.func.blockParams(block)) |p| {
+                if (self.func.types.type_kind(self.func.valueType(p)) == .float) return self.func.valueType(p);
+            }
+            for (self.func.blockInsts(block)) |inst| {
+                const r = self.func.instResult(inst) orelse continue;
+                if (self.func.types.type_kind(self.func.valueType(r)) == .float) return self.func.valueType(r);
+            }
+        }
+        return null;
+    }
+
     /// Load each push-constant uniform float into its parameter (AccessChain + Load).
     fn emitUniformLoads(self: *Emitter, sc: ShaderBlockCtx, params: []const Value) Error!void {
         var j: u32 = 0;
-        while (j < sc.uniform_count) : (j += 1) {
-            const idx = try self.indexConstId(j);
+        while (j < sc.uniform_members.len) : (j += 1) {
+            const idx = try self.indexConstId(sc.uniform_members[j]);
             const ptr = self.fresh();
             try self.emit(&self.body, op.AccessChain, &.{ sc.pc_float_ptr, ptr, sc.pc_var, idx });
             const val = self.fresh();
@@ -519,7 +550,7 @@ const Emitter = struct {
         if (idx == 0) {
             if (shader) |sc| {
                 try self.emitInputLoads(sc, self.func.blockParams(block));
-                if (sc.uniform_count > 0) try self.emitUniformLoads(sc, self.func.blockParams(block));
+                if (sc.uniform_members.len > 0) try self.emitUniformLoads(sc, self.func.blockParams(block));
             }
         } else {
             // Block parameters of a non-entry block become OpPhi.
@@ -644,7 +675,11 @@ const Emitter = struct {
 
         var total_in: usize = 0;
         for (info.inputs) |iv| total_in += iv.components;
-        if (total_in + info.uniform_count != params.len) return error.UnsupportedConstruct;
+        var dyn_floats: u32 = 0;
+        for (info.dyn_uniforms) |d| dyn_floats += d.floats;
+        if (dyn_floats > info.uniform_count) return error.UnsupportedConstruct;
+        const static_floats = info.uniform_count - dyn_floats;
+        if (total_in + static_floats != params.len) return error.UnsupportedConstruct;
 
         try self.emit(&self.caps, op.Capability, &.{1}); // Shader
         if (ir.function.functionUsesF16(self.func)) try self.emit(&self.caps, op.Capability, &.{9}); // Float16
@@ -865,16 +900,41 @@ const Emitter = struct {
         try self.emit(&self.body, op.Function, &.{ void_id, main_id, 0, fnty });
         // Push-constant block for the (float-flattened) uniforms.
         var sc = ShaderBlockCtx{ .input_recs = input_recs.items, .outputs = out_recs.items };
+        var param_members: []u32 = &.{};
+        defer if (param_members.len > 0) self.allocator.free(param_members);
         if (info.uniform_count > 0) {
-            const f32_ty = try self.typeId(self.func.valueType(params[total_in]));
+            const f32_ty = try self.typeId(if (static_floats > 0) self.func.valueType(params[total_in]) else self.firstFloatType() orelse return error.UnsupportedConstruct);
+            param_members = try self.allocator.alloc(u32, static_floats);
+            if (info.dyn_uniforms.len > 0) self.dyn_pc_members = try self.allocator.alloc(u32, info.dyn_uniforms.len);
             var members: std.ArrayList(u32) = .empty;
             defer members.deinit(self.allocator);
             const struct_ty = self.fresh();
             try members.append(self.allocator, struct_ty);
-            for (0..info.uniform_count) |_| try members.append(self.allocator, f32_ty);
+            // One member per static float, one `float[N]` member per dynamic run.
+            var offset: u32 = 0;
+            var run_ix: usize = 0;
+            var param: usize = 0;
+            while (offset < info.uniform_count) {
+                const member: u32 = @intCast(members.items.len - 1);
+                try self.emit(&self.annotations, op.MemberDecorate, &.{ struct_ty, member, op.Decoration.offset, offset * 4 });
+                if (run_ix < info.dyn_uniforms.len and info.dyn_uniforms[run_ix].offset_floats == offset) {
+                    const floats = info.dyn_uniforms[run_ix].floats;
+                    const array_ty = self.fresh();
+                    try self.emit(&self.decls, op.TypeArray, &.{ array_ty, f32_ty, try self.indexConstId(floats) });
+                    try self.emit(&self.annotations, op.Decorate, &.{ array_ty, op.Decoration.array_stride, 4 });
+                    try members.append(self.allocator, array_ty);
+                    self.dyn_pc_members[run_ix] = member;
+                    offset += floats;
+                    run_ix += 1;
+                } else {
+                    try members.append(self.allocator, f32_ty);
+                    param_members[param] = member;
+                    param += 1;
+                    offset += 1;
+                }
+            }
             try self.emit(&self.decls, op.TypeStruct, members.items);
             try self.emit(&self.annotations, op.Decorate, &.{ struct_ty, op.Decoration.block });
-            for (0..info.uniform_count) |i| try self.emit(&self.annotations, op.MemberDecorate, &.{ struct_ty, @intCast(i), op.Decoration.offset, @intCast(i * 4) });
             const struct_ptr = try self.ptrTypeId(struct_ty, op.StorageClass.push_constant);
             const pc_var = self.fresh();
             try self.emit(&self.decls, op.Variable, &.{ struct_ptr, pc_var, op.StorageClass.push_constant });
@@ -883,6 +943,9 @@ const Emitter = struct {
             sc.f32_ty = f32_ty;
             sc.uniform_base = total_in;
             sc.uniform_count = info.uniform_count;
+            sc.uniform_members = param_members;
+            self.dyn_pc_var = pc_var;
+            self.dyn_pc_float_ptr = sc.pc_float_ptr;
         }
         const visited = try self.allocator.alloc(bool, n);
         defer self.allocator.free(visited);
@@ -1026,6 +1089,17 @@ const Emitter = struct {
             .call => |c| {
                 const name = self.func.symbolName(c.symbol);
                 const args = self.func.valueList(c.args);
+                // `uniform.load.<n>(i)` reads float `i` of dynamic uniform run n from the
+                // push-constant block with a runtime index.
+                if (std.mem.startsWith(u8, name, "uniform.load.")) {
+                    const array_ix = std.fmt.parseInt(usize, name["uniform.load.".len..], 10) catch return error.UnsupportedConstruct;
+                    if (array_ix >= self.dyn_pc_members.len or args.len != 1) return error.UnsupportedConstruct;
+                    const ptr = self.fresh();
+                    const member = try self.indexConstId(self.dyn_pc_members[array_ix]);
+                    try self.emit(&self.body, op.AccessChain, &.{ self.dyn_pc_float_ptr, ptr, self.dyn_pc_var, member, self.idFor(args[0]) });
+                    try self.emit(&self.body, op.Load, &.{ try self.typeId(res_ty), self.idFor(result), ptr });
+                    return;
+                }
                 // A `tex.sample.<binding>` call samples a sampled-image: construct the uv
                 // vector, load the sampler, OpImageSampleImplicitLod -> a vec4 result.
                 // A `tex.sampleLod.<binding>` is an EXPLICIT-LOD 2D sample (textureLod): like

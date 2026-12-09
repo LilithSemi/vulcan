@@ -169,13 +169,22 @@ pub const UniformBlockMember = struct {
     tight_stride: u32,
 };
 
+/// A run of default-block floats with no entry parameters: a uniform array that the shader
+/// indexes at run time. Its elements are read with `uniform.load.<n>(float_index)` calls,
+/// n counting the runs in order. A runtime index outside the array clamps to the nearest
+/// element, so a read never leaves the array.
+pub const DynUniform = struct { offset_floats: u32, float_count: u32 };
+
 pub const ShaderInterface = struct {
     inputs: []ShaderVar,
     /// Every shader output: a vertex shader writing gl_Position AND varyings has more than
     /// one. A fragment shader has its single color output (`gl_FragColor` / the `out`).
     outputs: []ShaderOutput,
     local_size: [3]u32,
+    /// Floats in the default uniform block, runtime-indexed arrays included.
     uniform_count: u32 = 0,
+    /// The runtime-indexed uniform arrays, ascending by offset. They have no entry parameters.
+    dyn_uniforms: []DynUniform = &.{},
     sampler_count: u32 = 0,
     /// The default-uniform-block members, in declaration order, with their float offsets.
     /// Empty when the shader declares no (non-sampler) uniforms.
@@ -202,6 +211,7 @@ pub const LoweredShader = struct {
             if (o.name.len > 0) self.allocator.free(o.name); // duped varying name (builtins are "")
         }
         self.allocator.free(self.interface.outputs);
+        self.allocator.free(self.interface.dyn_uniforms);
         for (self.interface.uniforms) |u| self.allocator.free(u.name);
         self.allocator.free(self.interface.uniforms);
         for (self.interface.samplers) |s| self.allocator.free(s.name);
@@ -230,6 +240,24 @@ pub fn compileShader(allocator: std.mem.Allocator, source: []const u8) Error!Low
 /// Stage-aware shader compile (see `compileShader`). The stage resolves GLSL ES 1.00
 /// `varying`/`attribute` and `gl_FragColor`.
 pub fn compileShaderStage(allocator: std.mem.Allocator, source: []const u8, stage: ShaderStage) Error!LoweredShader {
+    // A uniform array indexed at run time cannot be scalarized into parameters. The first
+    // attempt records each such array by name and fails. The next attempt keeps those
+    // arrays as memory reads.
+    var dyn: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (dyn.items) |name| allocator.free(name);
+        dyn.deinit(allocator);
+    }
+    while (true) {
+        const known = dyn.items.len;
+        return compileShaderAttempt(allocator, source, stage, &dyn) catch |err| {
+            if (err == error.Unsupported and dyn.items.len > known) continue;
+            return err;
+        };
+    }
+}
+
+fn compileShaderAttempt(allocator: std.mem.Allocator, source: []const u8, stage: ShaderStage, dyn: *std.ArrayList([]const u8)) Error!LoweredShader {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const pp = try preprocess.run(arena.allocator(), source);
@@ -251,8 +279,10 @@ pub fn compileShaderStage(allocator: std.mem.Allocator, source: []const u8, stag
     var inputs: std.ArrayList(ShaderVar) = .empty;
     errdefer inputs.deinit(allocator);
 
-    var l = L{ .func = &func, .block = entry, .env = &env, .allocator = allocator, .stage = stage, .user_fns = ast.functions, .structs = ast.structs, .comp_arena = arena.allocator() };
+    var l = L{ .func = &func, .block = entry, .env = &env, .allocator = allocator, .stage = stage, .user_fns = ast.functions, .structs = ast.structs, .comp_arena = arena.allocator(), .dyn_names = dyn };
     defer l.loops.deinit(allocator);
+    defer l.uniform_arrays.deinit(allocator);
+    defer l.dyn_arrays.deinit(allocator);
     defer l.samplers.deinit(allocator);
     defer l.sampler_cube.deinit(allocator);
     defer l.sampler_3d.deinit(allocator);
@@ -360,6 +390,8 @@ pub fn compileShaderStage(allocator: std.mem.Allocator, source: []const u8, stag
     // emitted PushConstant block's Offset = i*4 layout, so the table offsets line up with
     // the shader's loads.
     var uniform_count: u32 = 0;
+    var dyn_ranges: std.ArrayList(DynUniform) = .empty;
+    defer dyn_ranges.deinit(allocator);
     var uniform_members: std.ArrayList(UniformMember) = .empty;
     errdefer {
         for (uniform_members.items) |u| allocator.free(u.name);
@@ -421,6 +453,13 @@ pub fn compileShaderStage(allocator: std.mem.Allocator, source: []const u8, stag
         const elem_floats: u32 = if (md != 0) @intCast(@as(usize, md) * md) else if (n != 0) @intCast(n) else 1;
         const len: u32 = g.array_len orelse 1;
         const base_offset = uniform_count;
+        if (g.array_len != null and nameIn(dyn.items, g.name)) {
+            try l.dyn_arrays.append(allocator, .{ .name = g.name, .run = @intCast(dyn_ranges.items.len), .len = len, .elem_floats = elem_floats, .mat_dim = md, .vec_len = n });
+            try dyn_ranges.append(allocator, .{ .offset_floats = base_offset, .float_count = elem_floats * len });
+            uniform_count += elem_floats * len;
+            try uniform_members.append(allocator, .{ .name = owned_name, .offset_floats = base_offset, .float_count = elem_floats, .mat_dim = md, .array_len = len });
+            continue;
+        }
         // Build a Val per element (each reading its own push-constant params) so a
         // constant-indexed `name[i]` resolves to element i's components.
         var elems = try l.comp_arena.alloc(Val, len);
@@ -443,6 +482,7 @@ pub fn compileShaderStage(allocator: std.mem.Allocator, source: []const u8, stag
             try env.append(allocator, .{ .name = g.name, .val = elems[0] });
         } else {
             try env.append(allocator, .{ .name = g.name, .val = .{ .array = .{ .elems = elems } } });
+            try l.uniform_arrays.append(allocator, .{ .name = g.name, .elems = elems });
         }
         try uniform_members.append(allocator, .{ .name = owned_name, .offset_floats = base_offset, .float_count = elem_floats, .mat_dim = md, .array_len = len });
     }
@@ -644,9 +684,12 @@ pub fn compileShaderStage(allocator: std.mem.Allocator, source: []const u8, stag
         });
     }
 
+    const dyn_ranges_owned = try dyn_ranges.toOwnedSlice(allocator);
+    errdefer allocator.free(dyn_ranges_owned);
+
     return .{
         .func = func,
-        .interface = .{ .inputs = try inputs.toOwnedSlice(allocator), .outputs = try outputs.toOwnedSlice(allocator), .local_size = ast.local_size orelse .{ 1, 1, 1 }, .uniform_count = uniform_count, .sampler_count = @intCast(l.samplers.items.len), .uniforms = try uniform_members.toOwnedSlice(allocator), .samplers = try sampler_members.toOwnedSlice(allocator), .uniform_blocks = try block_records.toOwnedSlice(allocator) },
+        .interface = .{ .inputs = try inputs.toOwnedSlice(allocator), .outputs = try outputs.toOwnedSlice(allocator), .local_size = ast.local_size orelse .{ 1, 1, 1 }, .uniform_count = uniform_count, .dyn_uniforms = dyn_ranges_owned, .sampler_count = @intCast(l.samplers.items.len), .uniforms = try uniform_members.toOwnedSlice(allocator), .samplers = try sampler_members.toOwnedSlice(allocator), .uniform_blocks = try block_records.toOwnedSlice(allocator) },
         .allocator = allocator,
     };
 }
@@ -741,6 +784,20 @@ const LoopCtx = struct { exit: Block, cont: Block, len: usize };
 /// `ret_ty` is the callee's declared return type (returns coerce to it).
 const InlineCtx = struct { exit: Block, ret_ty: Type };
 
+const UniformArray = struct { name: []const u8, elems: []Val };
+
+/// A uniform array read with `uniform.load.<run>` calls. `elem_floats` is the stride of one
+/// element, `mat_dim` is the matrix size (0 for a scalar or vector) and `vec_len` the vector
+/// size (0 for a scalar or matrix).
+const DynArray = struct {
+    name: []const u8,
+    run: u32,
+    len: u32,
+    elem_floats: u32,
+    mat_dim: u8,
+    vec_len: u8,
+};
+
 const L = struct {
     func: *Function,
     block: Block,
@@ -776,6 +833,14 @@ const L = struct {
     /// image sampled with a vec4 (uv, layer, dref) that returns a SCALAR depth-compare result. Also
     /// flagged in `sampler_2darray` (so the emitter picks 2D-Arrayed dim); distinct from the cube case.
     sampler_2darray_shadow: std.ArrayList(bool) = .empty,
+    /// Default-block uniform arrays that are scalarized into parameters, to tell a runtime
+    /// index into one apart from an index into a local array.
+    uniform_arrays: std.ArrayList(UniformArray) = .empty,
+    /// Uniform arrays kept as memory reads because the shader indexes them at run time.
+    dyn_arrays: std.ArrayList(DynArray) = .empty,
+    /// Names of the uniform arrays the previous attempt found a runtime index into. A
+    /// runtime index into another uniform array appends its name here.
+    dyn_names: ?*std.ArrayList([]const u8) = null,
     /// Module-level user functions (excluding `main`), for inlining at call sites.
     user_fns: []const parser.Function = &.{},
     /// User-declared struct definitions, for member-name -> field-index resolution and
@@ -1517,8 +1582,13 @@ fn lowerExpr(l: *L, e: *parser.Expr) Error!Val {
         .swizzle => |s| return lowerSwizzleOrMember(l, s.value, s.field),
         .ternary => |t| return lowerTernary(l, t.cond, t.then, t.@"else"),
         .index => |ix| {
+            if (ix.value.* == .ident and l.lookup(ix.value.ident) == null) {
+                for (l.dyn_arrays.items) |d| {
+                    if (std.mem.eql(u8, d.name, ix.value.ident)) return lowerDynIndex(l, d, ix.index);
+                }
+            }
             const base = try lowerExpr(l, ix.value);
-            const idx = try constIndex(l, ix.index);
+            const idx = constIndex(l, ix.index) catch |err| return noteDynamicIndex(l, ix.value, base, err);
             switch (base) {
                 .array => |a| {
                     if (idx >= a.elems.len) return error.TypeMismatch;
@@ -1541,6 +1611,68 @@ fn lowerExpr(l: *L, e: *parser.Expr) Error!Val {
         },
         .struct_ctor => |sc| return lowerStructCtor(l, sc.name, sc.args),
     }
+}
+
+fn nameIn(names: []const []const u8, name: []const u8) bool {
+    for (names) |n| if (std.mem.eql(u8, n, name)) return true;
+    return false;
+}
+
+/// A non-constant index reached `base`. When `base` is a scalarized uniform array, record
+/// its name so the next attempt keeps it as memory. `err` is returned unchanged.
+fn noteDynamicIndex(l: *L, value: *parser.Expr, base: Val, err: Error) Error {
+    if (err != error.Unsupported or base != .array or value.* != .ident) return err;
+    const names = l.dyn_names orelse return err;
+    for (l.uniform_arrays.items) |u| {
+        if (u.elems.ptr != base.array.elems.ptr or nameIn(names.items, u.name)) continue;
+        const owned = l.allocator.dupe(u8, u.name) catch return error.OutOfMemory;
+        names.append(l.allocator, owned) catch {
+            l.allocator.free(owned);
+            return error.OutOfMemory;
+        };
+    }
+    return err;
+}
+
+/// `arr[i]` on a uniform array kept as memory. The element is read float by float with
+/// `uniform.load.<run>(index)`, so every backend sees the same runtime-indexed block read.
+/// A constant index is bounds checked at compile time and any other index clamps into the
+/// array.
+fn lowerDynIndex(l: *L, d: DynArray, index_expr: *parser.Expr) Error!Val {
+    const i32t = try irType(l.func, .int);
+    const first: Value = blk: {
+        if (try constInt(l, index_expr)) |c| {
+            if (c < 0 or c >= d.len) return error.TypeMismatch;
+            break :blk try l.func.appendInst(l.block, i32t, .{ .iconst = c * d.elem_floats });
+        }
+        const iv = try lowerExpr(l, index_expr);
+        if (iv != .scalar or !isInt(iv.scalar.ty)) return error.TypeMismatch;
+        const i = (try coerce(l, iv.scalar, .int)).value;
+        const bool_t = try irType(l.func, .bool);
+        const lo = try l.func.appendInst(l.block, i32t, .{ .iconst = 0 });
+        const hi = try l.func.appendInst(l.block, i32t, .{ .iconst = d.len - 1 });
+        const neg = try l.func.appendInst(l.block, bool_t, .{ .icmp = .{ .op = .lt, .lhs = i, .rhs = lo } });
+        const above = try l.func.appendInst(l.block, i32t, .{ .select = .{ .cond = neg, .then = lo, .@"else" = i } });
+        const over = try l.func.appendInst(l.block, bool_t, .{ .icmp = .{ .op = .gt, .lhs = above, .rhs = hi } });
+        const clamped = try l.func.appendInst(l.block, i32t, .{ .select = .{ .cond = over, .then = hi, .@"else" = above } });
+        const stride = try l.func.appendInst(l.block, i32t, .{ .iconst = d.elem_floats });
+        break :blk try l.func.appendInst(l.block, i32t, .{ .arith = .{ .op = .mul, .lhs = clamped, .rhs = stride } });
+    };
+
+    const f32t = try f32Type(l);
+    var namebuf: [32]u8 = undefined;
+    const name = std.fmt.bufPrint(&namebuf, "uniform.load.{d}", .{d.run}) catch unreachable;
+    var comps: [16]Value = undefined;
+    for (0..d.elem_floats) |k| {
+        const at = if (k == 0) first else blk: {
+            const off = try l.func.appendInst(l.block, i32t, .{ .iconst = @intCast(k) });
+            break :blk try l.func.appendInst(l.block, i32t, .{ .arith = .{ .op = .add, .lhs = first, .rhs = off } });
+        };
+        comps[k] = try l.func.appendCall(l.block, f32t, name, &.{at});
+    }
+    if (d.mat_dim != 0) return .{ .matrix = .{ .comps = comps, .dim = d.mat_dim } };
+    if (d.vec_len != 0) return .{ .vector = .{ .comps = comps[0..4].*, .len = d.vec_len } };
+    return .{ .scalar = .{ .value = comps[0], .ty = .float } };
 }
 
 /// Evaluate a compile-time-constant integer index (a literal, a bound loop variable, or a
