@@ -60,6 +60,10 @@ pub const CodeBuffer = backend.jit.CodeBuffer;
 
 pub const Error = backend.isel.Error || backend.jit.Error || backend.link.Error || std.mem.Allocator.Error;
 
+fn hostAbi() backend.isel.Abi {
+    return if (builtin.os.tag.isDarwin()) .apple else .aapcs64;
+}
+
 /// Compile `func` to host machine code (bytes). The caller owns the slice. The
 /// `[]u32`-emitting backends (aarch64, riscv64) are reinterpreted as bytes.
 pub fn compile(allocator: std.mem.Allocator, func: *const Function) Error![]u8 {
@@ -69,8 +73,7 @@ pub fn compile(allocator: std.mem.Allocator, func: *const Function) Error![]u8 {
     // read and write its stack arguments the way the host caller passes them. Everywhere else the host
     // ABI is AAPCS64, so this is byte-identical to the plain `selectFunction` path.
     if (comptime arch == .aarch64) {
-        const abi: backend.isel.Abi = if (builtin.os.tag.isDarwin()) .apple else .aapcs64;
-        var compiled = try backend.isel.compileFunction(allocator, func, .{ .abi = abi });
+        var compiled = try backend.isel.compileFunction(allocator, func, .{ .abi = hostAbi() });
         defer compiled.deinit(allocator);
         return allocator.dupe(u8, std.mem.sliceAsBytes(compiled.code));
     }
@@ -187,6 +190,7 @@ pub fn jitModuleData(allocator: std.mem.Allocator, funcs: []const ModuleFunction
 pub fn jitModuleDataWith(allocator: std.mem.Allocator, provider: Provider, funcs: []const ModuleFunction, data: []const ModuleData) Error!JittedModule {
     var m = backend.link.Module{};
     defer m.deinit(allocator);
+    if (comptime arch == .aarch64) m.abi = hostAbi();
     for (funcs) |f| try m.addFunction(allocator, f.name, f.func);
     for (data) |d| switch (d.kind) {
         .rodata => try m.addDataRelocs(allocator, d.name, d.bytes, d.relocs),
