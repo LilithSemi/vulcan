@@ -40,6 +40,8 @@ pub const Module = struct {
     /// When set, `object.writeModule` selects code for this microarch model
     /// instead of the generic default. Null keeps the generic path.
     model: ?*const mm.Model = null,
+    /// Calling convention of the emitted code. In-process JIT callers set the host ABI.
+    abi: isel.Abi = .aapcs64,
 
     pub const Entry = struct { name: []const u8, func: *const Function };
 
@@ -144,7 +146,7 @@ pub fn compileModule(allocator: std.mem.Allocator, module: *const Module) Error!
     defer allocator.free(word_off);
     var total: usize = 0;
     for (funcs, 0..) |e, i| {
-        compiled[i] = try isel.compileFunction(allocator, e.func, .{});
+        compiled[i] = try isel.compileFunction(allocator, e.func, .{ .abi = module.abi });
         n = i + 1;
         word_off[i] = total;
         total += compiled[i].code.len;
@@ -432,4 +434,30 @@ test "applyGlobalReloc patches adrp/add immediates to the resolved page delta an
     // The rd and rn fields, bits [4:0] and [9:5], are untouched.
     try std.testing.expectEqual(@as(u32, @backingInt(encode.Reg.x3)), add_word & 0x1F);
     try std.testing.expectEqual(@as(u32, @backingInt(encode.Reg.x3)), (add_word >> 5) & 0x1F);
+}
+
+test "compileModule follows the module ABI for stack parameters" {
+    const allocator = std.testing.allocator;
+    var func = Function.init(allocator);
+    defer func.deinit();
+    const u32_t = try func.types.intern(.{ .int = .{ .signedness = .unsigned, .bits = 32 } });
+    const b = try func.appendBlock();
+    var last: ir.function.Value = undefined;
+    for (0..10) |_| last = try func.appendBlockParam(b, u32_t);
+    func.setTerminator(b, .{ .ret = ir.function.Ret.one(last) });
+
+    var module: Module = .{};
+    defer module.deinit(allocator);
+    try module.addFunction(allocator, "f", &func);
+
+    // The two stack words load as one `ldp x9, x10, [sp]` (8-byte slots) under AAPCS64
+    // and as one `ldp w9, w10, [sp]` (4-byte slots) under the Apple ABI.
+    var aapcs = try compileModule(allocator, &module);
+    defer aapcs.deinit(allocator);
+    try std.testing.expectEqual(@as(u32, 0xA9402BE9), aapcs.code[0]);
+
+    module.abi = .apple;
+    var apple = try compileModule(allocator, &module);
+    defer apple.deinit(allocator);
+    try std.testing.expectEqual(@as(u32, 0x29402BE9), apple.code[0]);
 }
