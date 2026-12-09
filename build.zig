@@ -925,9 +925,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "asahi", .module = asahi_dep.module("asahi") },
         },
     }) });
-    const run_apple_execute = b.addRunArtifact(apple_execute);
-    test_step.dependOn(&run_apple_execute.step);
-    b.step("test-apple-execute", "Run Apple AGX hardware execution tests").dependOn(&run_apple_execute.step);
+    test_step.dependOn(&b.addRunArtifact(apple_execute).step);
 
     const apple_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("libs/vulcan-target/apple/tests/compile.zig"),
