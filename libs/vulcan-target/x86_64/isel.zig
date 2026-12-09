@@ -2594,19 +2594,19 @@ fn lowerInst(allocator: std.mem.Allocator, ctx: *Ctx, inst: ir.function.Inst) Er
             if (isVector(func, result)) {
                 // Per-lane vector select from a cmpps mask: `result = (then &
                 // mask) | (else & ~mask)`. This uses SSE1 and/andn/or only,
-                // since there is no SSE4.1 blendv on the baseline. The code
-                // builds both halves in the reserved scratch xmm registers,
-                // so it never clobbers the operand registers.
+                // since there is no SSE4.1 blendv on the baseline. The then
+                // half is built in xmm_op1 before the else operand is read, since
+                // a spilled else operand reloads into xmm_scratch.
                 const mask = try ctx.useXmm(allocator, s.cond, xmm_op0);
                 const tr = try ctx.useXmm(allocator, s.then, xmm_op1);
+                if (mask != xmm_op0) try ctx.put(allocator, encode.movupsRR(xmm_op0, mask));
+                if (tr != xmm_op1) try ctx.put(allocator, encode.movupsRR(xmm_op1, tr));
+                try ctx.put(allocator, encode.andps(xmm_op1, xmm_op0)); // then & mask
                 const el = try ctx.useXmm(allocator, s.@"else", xmm_scratch);
-                try ctx.put(allocator, encode.movupsRR(xmm_op0, mask)); // op0 = mask, for the two ands
-                try ctx.put(allocator, encode.movupsRR(xmm_scratch, tr));
-                try ctx.put(allocator, encode.andps(xmm_scratch, xmm_op0)); // then & mask
                 try ctx.put(allocator, encode.andnps(xmm_op0, el)); // op0 = (~mask) & else
-                try ctx.put(allocator, encode.orps(xmm_scratch, xmm_op0)); // combine both halves
+                try ctx.put(allocator, encode.orps(xmm_op1, xmm_op0)); // combine both halves
                 const rd = try ctx.dstXmm(result, xmm_scratch);
-                if (rd != xmm_scratch) try ctx.put(allocator, encode.movupsRR(rd, xmm_scratch));
+                try ctx.put(allocator, encode.movupsRR(rd, xmm_op1));
                 try ctx.storeXmm(allocator, result, rd);
                 return;
             }

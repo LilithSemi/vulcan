@@ -777,6 +777,90 @@ test "wimmer-x86: a vector live across a call survives (callee-saved not availab
     }
 }
 
+/// `select(a < b, a, b)` per lane after a call. Every xmm register is caller-saved, so both vectors
+/// are spilled across the call and reloaded at the select.
+fn buildSelectAcrossCall(allocator: std.mem.Allocator) anyerror!Function {
+    var func = Function.init(allocator);
+    errdefer func.deinit();
+    const t = try func.types.intern(.{ .float = .f32 });
+    const v4 = try func.types.intern(.{ .vector = .{ .len = 4, .elem = t } });
+    const entry = try func.appendBlock();
+    var ap: [4]Value = undefined;
+    var bp: [4]Value = undefined;
+    for (0..4) |i| ap[i] = try func.appendBlockParam(entry, t);
+    for (0..4) |i| bp[i] = try func.appendBlockParam(entry, t);
+    const va = try func.appendInst(entry, v4, .{ .struct_new = .{ .fields = try func.internValueList(&ap) } });
+    const vb = try func.appendInst(entry, v4, .{ .struct_new = .{ .fields = try func.internValueList(&bp) } });
+    const mask = try func.appendInst(entry, v4, .{ .icmp = .{ .op = .lt, .lhs = va, .rhs = vb } });
+    const cr = try func.appendCall(entry, t, "callee", &.{ap[0]});
+    const low = try func.appendInst(entry, v4, .{ .select = .{ .cond = mask, .then = va, .@"else" = vb } });
+    var c: [4]Value = undefined;
+    for (0..4) |i| c[i] = try func.appendInst(entry, t, .{ .extract = .{ .aggregate = low, .index = @intCast(i) } });
+    const s01 = try func.appendInst(entry, t, .{ .arith = .{ .op = .add, .lhs = c[0], .rhs = c[1] } });
+    const s012 = try func.appendInst(entry, t, .{ .arith = .{ .op = .add, .lhs = s01, .rhs = c[2] } });
+    const s0123 = try func.appendInst(entry, t, .{ .arith = .{ .op = .add, .lhs = s012, .rhs = c[3] } });
+    const s = try func.appendInst(entry, t, .{ .arith = .{ .op = .add, .lhs = s0123, .rhs = cr } });
+    func.setTerminator(entry, .{ .ret = ir.function.Ret.one(s) });
+    return func;
+}
+
+test "wimmer-x86: a vector select keeps its else lanes when both arms were spilled across a call" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    // Each row mixes lanes where a < b with lanes where it is not, so the else arm is read.
+    const inputs = [_][8]f32{
+        .{ 1.1, 9.3, 2.7, 7.9, 3.3, 4.1, 6.7, 0.9 },
+        .{ -2.3, 5.7, 10.1, -1.9, 4.3, 3.1, -6.1, 8.7 },
+    };
+
+    var callee = try buildDoubleCallee(allocator);
+    defer callee.deinit();
+    var callee_c = isel.compile(allocator, &callee) catch |e| switch (e) {
+        error.Unsupported => return error.SkipZigTest,
+        else => return e,
+    };
+    defer callee_c.deinit(allocator);
+
+    for (inputs) |fargs| {
+        var ref_caller = try buildSelectAcrossCall(allocator);
+        defer ref_caller.deinit();
+        var wim_caller = try buildSelectAcrossCall(allocator);
+        defer wim_caller.deinit();
+        var ref_caller_c = isel.compile(allocator, &ref_caller) catch |e| switch (e) {
+            error.Unsupported => return error.SkipZigTest,
+            else => return e,
+        };
+        defer ref_caller_c.deinit(allocator);
+        var wim_caller_c = try isel.compileFunctionWimmerX86(allocator, &wim_caller);
+        defer wim_caller_c.deinit(allocator);
+
+        var s: f32 = @min(fargs[0], fargs[4]);
+        s = s + @min(fargs[1], fargs[5]);
+        s = s + @min(fargs[2], fargs[6]);
+        s = s + @min(fargs[3], fargs[7]);
+        s = s + (fargs[0] + fargs[0]);
+        // The harness compares the low byte only, so a result whose else lanes were lost must differ.
+        var lost: f32 = if (fargs[0] < fargs[4]) fargs[0] else 0;
+        lost = lost + (if (fargs[1] < fargs[5]) fargs[1] else 0);
+        lost = lost + (if (fargs[2] < fargs[6]) fargs[2] else 0);
+        lost = lost + (if (fargs[3] < fargs[7]) fargs[3] else 0);
+        lost = lost + (fargs[0] + fargs[0]);
+        try std.testing.expect(@as(u8, @truncate(@as(u32, @bitCast(lost)))) != @as(u8, @truncate(@as(u32, @bitCast(s)))));
+        const want: u8 = @truncate(@as(u32, @bitCast(s)));
+
+        const ref = linkRunFloat(io, allocator, &ref_caller_c, &callee_c, &fargs) catch |e| switch (e) {
+            error.SkipZigTest => return error.SkipZigTest,
+            else => return e,
+        };
+        const got = linkRunFloat(io, allocator, &wim_caller_c, &callee_c, &fargs) catch |e| switch (e) {
+            error.SkipZigTest => return error.SkipZigTest,
+            else => return e,
+        };
+        try std.testing.expectEqual(want, ref);
+        try std.testing.expectEqual(want, got);
+    }
+}
+
 /// A loop that carries a `lanes`-wide vector accumulator across block edges, entry to header and the
 /// body to header back-edge. `count` vectors stay live at once in the body, creating register
 /// pressure. The carried vector is used at the end of the body, so it stays live across the whole
