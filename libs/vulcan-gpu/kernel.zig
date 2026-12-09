@@ -132,6 +132,9 @@ pub const LaunchInfo = struct {
     block: [3]u32,
     /// The workgroup shared memory the kernel needs, in bytes.
     shared_bytes: u32,
+    /// The per-thread local memory the kernel spills into, in bytes. Zero when it spills nothing.
+    /// A runtime must back this much local memory per thread before it runs the kernel.
+    local_bytes: u32 = 0,
     /// Registers per thread. The backend writes this. It is meaningful ONLY for a target whose
     /// launch descriptor declares a register budget, such as the NVIDIA QMD. A target with no
     /// such budget, such as ET-SoC or the CPU offload path, writes 0 and its runtime ignores

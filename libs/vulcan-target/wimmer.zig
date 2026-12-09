@@ -216,6 +216,16 @@ pub const RegDescription = struct {
     // no local use, the operand stays live to the block boundary. This prevents a later value from
     // overwriting a decoupled instruction's source register while the instruction is in flight.
     lateRead: ?*const fn (ctx: *const anyopaque, func: *const Function, inst: Inst, operand: Value) bool = null,
+    // OPTIONAL keep-alive hook. Return a position when `v` must stay live up to and including it
+    // although no IR instruction reads `v` there, for example a register that hardware reads by
+    // number. The position uses this module's numbering. The range adds no use, so the value may
+    // leave its register where nothing reads it.
+    extraLiveRange: ?*const fn (ctx: *const anyopaque, func: *const Function, v: Value) ?u32 = null,
+    // OPTIONAL. When true, a value takes the lowest register that stays free for its whole lifetime
+    // instead of the one free the longest. This reuses registers early and keeps the highest
+    // register in use low, which a target that declares its register count needs. False keeps the
+    // allocator byte-identical.
+    prefer_low_registers: bool = false,
 
     /// Free every owned slice the backend builder allocated: each class's `allocatable` and
     /// `callee_saved`, the `classes` slice, each call site's per-class `regs` and its `clobbered`
@@ -701,6 +711,18 @@ pub fn buildIntervals(allocator: std.mem.Allocator, func: *const Function, desc:
             .from = block_from[bi],
             .to = until + 1,
         });
+    }
+
+    if (desc.extraLiveRange) |hook| {
+        for (0..nval) |v| {
+            if (!is_def[v]) continue;
+            const until = hook(desc.ctx, func, @fromBackingInt(@intCast(v))) orelse continue;
+            if (until < def_pos[v] or until >= pos) continue;
+            var bi: usize = 0;
+            while (until >= block_to[bi]) bi += 1;
+            used[bi * words_per_block + v / 64] |= @as(u64, 1) << @intCast(v % 64);
+            try range_lists[v].append(allocator, .{ .from = block_from[bi], .to = until + 1 });
+        }
     }
 
     // --- Liveness fixpoint: live_out[b] is the union of successors' live_in. live_in[b] is used[b]
@@ -1378,6 +1400,16 @@ fn tryAllocateFreeReg(
         if (spanPlaceable(&is_candidate, null, limit, h, current.regs, current.reg_align) and
             spanMin(&free_until, h, current.regs) >= current.end()) chosen = h;
     };
+    if (chosen == null and desc.prefer_low_registers) {
+        for (0..limit) |b| {
+            if (!spanPlaceable(&is_candidate, null, limit, b, current.regs, current.reg_align)) continue;
+            if (std.mem.indexOfScalar(u16, avoid, @intCast(b)) != null) continue;
+            if (spanMin(&free_until, b, current.regs) >= current.end()) {
+                chosen = @intCast(b);
+                break;
+            }
+        }
+    }
     if (chosen == null) {
         for (0..limit) |b| {
             if (!spanPlaceable(&is_candidate, null, limit, b, current.regs, current.reg_align)) continue;
