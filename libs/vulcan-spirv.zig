@@ -45,6 +45,7 @@ pub const emitShader = emit.emitShader;
 pub const ShaderInfo = emit.ShaderInfo;
 pub const Stage = emit.Stage;
 pub const InterfaceVar = emit.InterfaceVar;
+pub const DynUniform = emit.DynUniform;
 pub const OutputVar = emit.OutputVar;
 
 test {

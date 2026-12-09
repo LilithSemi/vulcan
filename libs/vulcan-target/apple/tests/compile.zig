@@ -362,3 +362,20 @@ test "patching uniforms writes the buffer address into both halves" {
     try std.testing.expectEqual(@as(u32, 0x12), std.mem.readInt(u32, program.bytes[patch.offset + 10 ..][0..4], .little));
     try std.testing.expectError(error.InvalidArgument, program.patchUniforms(&.{}));
 }
+
+test "a vertex shader that indexes a uniform array at run time compiles" {
+    const gpa = std.testing.allocator;
+    const source =
+        \\uniform vec4 uInstance[512];
+        \\varying vec4 vColor;
+        \\void main() {
+        \\    int i = gl_InstanceIndex * 4;
+        \\    vColor = uInstance[i + 1];
+        \\    gl_Position = uInstance[i];
+        \\}
+    ;
+    const words = try glsl.compileShaderToSpirv(gpa, source, .vertex);
+    defer gpa.free(words);
+    const program = try apple.compile(gpa, std.mem.sliceAsBytes(words), .vertex, no_layout, .rgba8_unorm, .{});
+    try std.testing.expect(program.uniform_patch_count > 0);
+}

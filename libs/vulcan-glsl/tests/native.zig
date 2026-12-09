@@ -5,6 +5,7 @@
 const std = @import("std");
 const glsl = @import("vulcan-glsl");
 const spirv = @import("vulcan-spirv");
+const ir = @import("vulcan-ir");
 const target = @import("vulcan-target");
 const native = target.native;
 
@@ -2056,4 +2057,153 @@ test "glsl: compound bitwise and shift assignments" {
     try std.testing.expectEqual(@as(i32, 1), try runI32(allocator, "int f(int x){ x %= 3; return x; }", "f", T, .{10}));
     // Compound assign inside a loop, combined: accumulate x|=(1<<i) then count via >>.
     try std.testing.expectEqual(@as(i32, 7), try runI32(allocator, "int f(int x){ int m=0; for(int i=0;i<x;i=i+1) m |= (1 << i); return m; }", "f", T, .{3})); // bits 0,1,2 = 7
+}
+
+/// Lower a vertex shader through SPIR-V, point each gl_Position store at an appended
+/// output buffer and run it on the host. The uniform block is passed as the pointer
+/// parameter the lowering gives a push-constant block.
+fn runVertexPosition(allocator: std.mem.Allocator, src: []const u8, instance: i32, block: []const f32) ![4]f32 {
+    const words = try glsl.compileShaderToSpirv(allocator, src, .vertex);
+    defer allocator.free(words);
+    var func = try spirv.lowerModule(allocator, words);
+    defer func.deinit();
+
+    const entry: ir.function.Block = @fromBackingInt(0);
+    const ptr_ty = try func.types.intern(.{ .ptr = .global });
+    const outbuf = try func.appendBlockParam(entry, ptr_ty);
+    for (0..func.blockCount()) |bi| {
+        const b: ir.function.Block = @fromBackingInt(@intCast(bi));
+        const snapshot = try allocator.dupe(ir.function.Inst, func.blockInsts(b));
+        defer allocator.free(snapshot);
+        var rewritten: std.ArrayList(ir.function.Inst) = .empty;
+        defer rewritten.deinit(allocator);
+        for (snapshot) |inst| {
+            const opcode = func.opcode(inst);
+            if (opcode == .store) {
+                var it = func.attributesOf(.{ .value = opcode.store.ptr });
+                while (it.next()) |attr| switch (attr) {
+                    .custom => |c| if (std.mem.eql(u8, c.key, "out_attr")) {
+                        const slot: usize = @intCast(c.value.int);
+                        const addr = try func.createInst(ptr_ty, .{ .arith_imm = .{ .op = .add, .lhs = outbuf, .imm = @intCast((slot - 0x70) / 4 * 4) } });
+                        try rewritten.append(allocator, func.definingInst(addr).?);
+                        func.opcodeMut(inst).* = .{ .store = .{ .value = opcode.store.value, .ptr = addr } };
+                    },
+                    else => {},
+                };
+            }
+            try rewritten.append(allocator, inst);
+        }
+        try func.setBlockInsts(b, rewritten.items);
+    }
+
+    var buf = try native.jitFunction(allocator, &func);
+    defer buf.deinit();
+    var out: [4]f32 = undefined;
+    buf.entry(*const fn (i32, [*]const f32, [*]f32) callconv(.c) void, 0)(instance, block.ptr, &out);
+    return out;
+}
+
+test "glsl: a vertex shader indexes a 512 vec4 uniform array by gl_InstanceIndex" {
+    if (@import("builtin").cpu.arch != .aarch64) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const src =
+        \\uniform vec4 uInstance[512];
+        \\void main() {
+        \\    int i = gl_InstanceIndex * 4;
+        \\    vec4 r0 = uInstance[i];
+        \\    vec4 r3 = uInstance[i + 3];
+        \\    gl_Position = r0 + r3;
+        \\}
+    ;
+    var block: [2048]f32 = undefined;
+    for (&block, 0..) |*f, i| f.* = @floatFromInt(i);
+
+    // Instance 3 reads vec4 12 and vec4 15: floats 48..51 and 60..63.
+    try std.testing.expectEqual([4]f32{ 108, 110, 112, 114 }, try runVertexPosition(allocator, src, 3, &block));
+    try std.testing.expectEqual([4]f32{ 12, 14, 16, 18 }, try runVertexPosition(allocator, src, 0, &block));
+    try std.testing.expectEqual([4]f32{ 4076, 4078, 4080, 4082 }, try runVertexPosition(allocator, src, 127, &block));
+    // An index past the end reads the last element, and a negative one the first.
+    try std.testing.expectEqual([4]f32{ 4088, 4090, 4092, 4094 }, try runVertexPosition(allocator, src, 200, &block));
+    try std.testing.expectEqual([4]f32{ 0, 2, 4, 6 }, try runVertexPosition(allocator, src, -5, &block));
+
+    var shader = try glsl.compileShaderWithLayout(allocator, src, .vertex);
+    defer shader.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), shader.uniforms.len);
+    try std.testing.expectEqual(@as(u32, 512), shader.uniforms[0].array_len);
+    try std.testing.expectEqual(@as(u32, 8192), shader.block_size);
+}
+
+test "glsl: a runtime uniform array index keeps the neighbouring uniforms in place" {
+    if (@import("builtin").cpu.arch != .aarch64) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const src =
+        \\uniform float scale;
+        \\uniform vec4 arr[8];
+        \\uniform float bias;
+        \\void main() {
+        \\    int i = gl_InstanceIndex;
+        \\    gl_Position = arr[i] * scale + arr[0] + vec4(bias);
+        \\}
+    ;
+    // scale at float 0, arr at floats 1..32, bias at float 33.
+    var block: [34]f32 = undefined;
+    block[0] = 2;
+    for (block[1..33], 0..) |*f, i| f.* = @floatFromInt(i);
+    block[33] = 100;
+    // Instance 5: arr[5] = (20..23), arr[0] = (0..3).
+    try std.testing.expectEqual([4]f32{ 140, 143, 146, 149 }, try runVertexPosition(allocator, src, 5, &block));
+}
+
+test "glsl: a mat4 uniform array indexed at run time" {
+    if (@import("builtin").cpu.arch != .aarch64) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const src =
+        \\uniform mat4 uM[4];
+        \\void main() {
+        \\    gl_Position = uM[gl_InstanceIndex & 3] * vec4(1.0, 2.0, 3.0, 4.0);
+        \\}
+    ;
+    var block: [64]f32 = undefined;
+    for (&block, 0..) |*f, i| f.* = @floatFromInt(i % 7 + i / 16);
+    for ([_]i32{ 0, 1, 2, 7 }) |instance| {
+        const m = block[@as(usize, @intCast(instance & 3)) * 16 ..][0..16];
+        var want: [4]f32 = undefined;
+        for (0..4) |row| {
+            want[row] = m[row] * 1 + m[4 + row] * 2 + m[8 + row] * 3 + m[12 + row] * 4;
+        }
+        try std.testing.expectEqual(want, try runVertexPosition(allocator, src, instance, &block));
+    }
+}
+
+test "glsl->spir-v: a runtime-indexed uniform array is one float array member" {
+    const allocator = std.testing.allocator;
+    const src =
+        \\uniform vec4 uInstance[512];
+        \\void main() { gl_Position = uInstance[gl_InstanceIndex]; }
+    ;
+    const words = try glsl.compileShaderToSpirv(allocator, src, .vertex);
+    defer allocator.free(words);
+    const op = spirv.opcodes;
+    var reader = try spirv.binary.Reader.init(words);
+    var arrays: u32 = 0;
+    var access_chains: u32 = 0;
+    while (try reader.next()) |inst| switch (inst.opcode) {
+        op.TypeArray => arrays += 1,
+        op.AccessChain => access_chains += 1,
+        else => {},
+    };
+    try std.testing.expectEqual(@as(u32, 1), arrays);
+    try std.testing.expectEqual(@as(u32, 4), access_chains);
+}
+
+test "glsl: a runtime index into a local array is still refused" {
+    const allocator = std.testing.allocator;
+    const src =
+        \\void main() {
+        \\    float a[4];
+        \\    a[0] = 1.0;
+        \\    gl_Position = vec4(a[gl_InstanceIndex]);
+        \\}
+    ;
+    try std.testing.expectError(error.Unsupported, glsl.compileShaderToSpirv(allocator, src, .vertex));
 }

@@ -163,6 +163,10 @@ pub fn compileShaderWithLayout(allocator: std.mem.Allocator, source: []const u8,
         shader.deinit();
     }
 
+    const dyn_uniforms = try allocator.alloc(spirv.DynUniform, shader.interface.dyn_uniforms.len);
+    defer allocator.free(dyn_uniforms);
+    for (shader.interface.dyn_uniforms, 0..) |d, i| dyn_uniforms[i] = .{ .offset_floats = d.offset_floats, .floats = d.float_count };
+
     const input_vars = try allocator.alloc(spirv.InterfaceVar, shader.interface.inputs.len);
     defer allocator.free(input_vars);
     for (shader.interface.inputs, 0..) |iv, i| input_vars[i] = .{ .location = iv.location, .components = iv.components, .builtin = iv.builtin };
@@ -191,6 +195,7 @@ pub fn compileShaderWithLayout(allocator: std.mem.Allocator, source: []const u8,
         .outputs = output_vars,
         .local_size = shader.interface.local_size,
         .uniform_count = shader.interface.uniform_count,
+        .dyn_uniforms = dyn_uniforms,
         .sampler_count = shader.interface.sampler_count,
         .sampler_is_cube = sampler_is_cube,
         .sampler_is_3d = sampler_is_3d,
@@ -239,6 +244,10 @@ pub fn compileShaderToSpirv(allocator: std.mem.Allocator, source: []const u8, st
     var shader = try lower.compileShaderStage(allocator, source, lower_stage);
     defer shader.deinit();
 
+    const dyn_uniforms = try allocator.alloc(spirv.DynUniform, shader.interface.dyn_uniforms.len);
+    defer allocator.free(dyn_uniforms);
+    for (shader.interface.dyn_uniforms, 0..) |d, i| dyn_uniforms[i] = .{ .offset_floats = d.offset_floats, .floats = d.float_count };
+
     const input_vars = try allocator.alloc(spirv.InterfaceVar, shader.interface.inputs.len);
     defer allocator.free(input_vars);
     for (shader.interface.inputs, 0..) |iv, i| input_vars[i] = .{ .location = iv.location, .components = iv.components, .builtin = iv.builtin };
@@ -265,6 +274,7 @@ pub fn compileShaderToSpirv(allocator: std.mem.Allocator, source: []const u8, st
         .outputs = output_vars,
         .local_size = shader.interface.local_size,
         .uniform_count = shader.interface.uniform_count,
+        .dyn_uniforms = dyn_uniforms,
         .sampler_count = shader.interface.sampler_count,
         .sampler_is_cube = sampler_is_cube,
         .sampler_is_3d = sampler_is_3d,

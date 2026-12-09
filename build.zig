@@ -982,6 +982,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "vulcan-spirv", .module = vulcan_spirv },
             .{ .name = "vulcan-target", .module = vulcan_target },
             .{ .name = "vulcan-opt", .module = vulcan_opt },
+            .{ .name = "vulcan-ir", .module = vulcan_ir },
         },
     }) });
     test_step.dependOn(&b.addRunArtifact(glsl_exec).step);
