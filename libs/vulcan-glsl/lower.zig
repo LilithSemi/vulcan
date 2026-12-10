@@ -277,7 +277,10 @@ fn compileShaderAttempt(allocator: std.mem.Allocator, source: []const u8, stage:
     var env: std.ArrayList(Var) = .empty;
     defer env.deinit(allocator);
     var inputs: std.ArrayList(ShaderVar) = .empty;
-    errdefer inputs.deinit(allocator);
+    errdefer {
+        for (inputs.items) |v| if (v.name.len > 0) allocator.free(v.name);
+        inputs.deinit(allocator);
+    }
 
     var l = L{ .func = &func, .block = entry, .env = &env, .allocator = allocator, .stage = stage, .user_fns = ast.functions, .structs = ast.structs, .comp_arena = arena.allocator(), .dyn_names = dyn };
     defer l.loops.deinit(allocator);
