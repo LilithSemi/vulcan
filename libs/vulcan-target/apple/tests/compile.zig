@@ -379,3 +379,57 @@ test "a vertex shader that indexes a uniform array at run time compiles" {
     const program = try apple.compile(gpa, std.mem.sliceAsBytes(words), .vertex, no_layout, .rgba8_unorm, .{});
     try std.testing.expect(program.uniform_patch_count > 0);
 }
+
+test "an instanced vertex shader with attributes, matrices and a 512 vec4 array compiles" {
+    const gpa = std.testing.allocator;
+    const source =
+        \\attribute vec3 aPosition;
+        \\attribute vec3 aNormal;
+        \\attribute vec2 aUv;
+        \\uniform mat4 uViewProj;
+        \\uniform vec4 uUvRepeat;
+        \\uniform vec4 uInstance[512];
+        \\varying vec3 vNormal;
+        \\varying vec3 vWorld;
+        \\varying vec2 vUv;
+        \\varying vec3 vColor;
+        \\void main() {
+        \\    int i = gl_InstanceIndex * 4;
+        \\    vec4 r0 = uInstance[i];
+        \\    vec4 r1 = uInstance[i + 1];
+        \\    vec4 r2 = uInstance[i + 2];
+        \\    vec4 p = vec4(aPosition, 1.0);
+        \\    vec3 world = vec3(dot(r0, p), dot(r1, p), dot(r2, p));
+        \\    vNormal = vec3(dot(r0.xyz, aNormal), dot(r1.xyz, aNormal), dot(r2.xyz, aNormal));
+        \\    vWorld = world;
+        \\    vUv = aUv * uUvRepeat.xy;
+        \\    vColor = uInstance[i + 3].rgb;
+        \\    gl_Position = uViewProj * vec4(world, 1.0);
+        \\}
+    ;
+    const words = try glsl.compileShaderToSpirv(gpa, source, .vertex);
+    defer gpa.free(words);
+    const attributes = [_]apple.VertexAttribute{
+        .{ .location = 0, .format = .r32g32b32_float, .offset = 0 },
+        .{ .location = 1, .format = .r32g32b32_float, .offset = 12 },
+        .{ .location = 2, .format = .r32g32_float, .offset = 24 },
+    };
+    const program = try apple.compile(gpa, std.mem.sliceAsBytes(words), .vertex, .{ .stride = 32, .attributes = &attributes }, .rgba8_unorm, .{});
+    try std.testing.expect(program.uniform_patch_count > 0);
+}
+
+test "a vertex shader that reads one element of a 512 vec4 array with a constant index compiles" {
+    const gpa = std.testing.allocator;
+    const words = try glsl.compileShaderToSpirv(gpa,
+        \\attribute vec3 aPosition;
+        \\uniform mat4 uViewProj;
+        \\uniform vec4 uInstance[512];
+        \\void main() {
+        \\    gl_Position = uViewProj * vec4(aPosition, 1.0) + uInstance[0] * 0.0;
+        \\}
+    , .vertex);
+    defer gpa.free(words);
+    const attributes = [_]apple.VertexAttribute{.{ .location = 0, .format = .r32g32b32_float, .offset = 0 }};
+    const program = try apple.compile(gpa, std.mem.sliceAsBytes(words), .vertex, .{ .stride = 12, .attributes = &attributes }, .rgba8_unorm, .{});
+    try std.testing.expect(program.uniform_patch_count > 0);
+}

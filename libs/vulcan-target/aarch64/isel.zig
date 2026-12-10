@@ -32,6 +32,17 @@ pub const Error = std.mem.Allocator.Error || error{Unsupported};
 
 const sp: Reg = .zr; // register 31 is the stack pointer in load/store/frame context
 
+/// The largest sp-relative byte offset a 64-bit or 128-bit load or store reaches with its
+/// 15-bit scaled immediate and a 16-byte aligned base.
+const max_frame_offset: usize = 32752;
+
+/// Narrow a frame offset to the immediate of a load or store. A frame that puts an access
+/// out of reach fails the compile.
+fn frameOffset(off: usize) Error!u15 {
+    if (off > max_frame_offset) return error.Unsupported;
+    return @intCast(off);
+}
+
 /// A shared no-fold analysis for the paths that must stay fold-agnostic (a Wimmer differential
 /// compile, the debug/liveness hooks): its `baseOf`/`offOf`/`isDeadAdd` behave as if nothing folded,
 /// so those paths emit byte-identical code to before address folding existed.
@@ -362,6 +373,7 @@ fn incomingStackByteOff(caps: ModelCaps, apple_off: *const std.AutoHashMapUnmana
 /// load exactly that width, sign- or zero-extended by the value's signedness. AAPCS64 keeps the plain
 /// 64-bit load (its 8-byte slot holds the value in the low bytes), so it stays byte-identical.
 fn emitGprStackLoad(allocator: std.mem.Allocator, code: *std.ArrayList(u32), dst: Reg, off: usize, caps: ModelCaps, func: *const Function, p: Value) Error!void {
+    if (off > max_frame_offset) return error.Unsupported;
     if (caps.abi != .apple) return code.append(allocator, encode.ldrOff(dst, sp, @intCast(off)));
     switch (func.types.type_kind(func.valueType(p))) {
         .bool => try code.append(allocator, encode.ldrbOff(dst, sp, @intCast(off))),
@@ -1545,6 +1557,7 @@ fn emitFromAllocation(allocator: std.mem.Allocator, func: *const Function, caps:
     const gr_save_off = va_reg_base; // x0..x7 -> [sp + gr_save_off ..], end (top) at +64
     const vr_save_off = va_reg_base + 64; // q0..q7 -> [sp + vr_save_off ..], end (top) at +128
     const va_end = if (func.is_variadic) va_reg_base + 192 else spill_base + spill_bytes;
+    if (va_end > max_frame_offset) return error.Unsupported;
     const frame: usize = if (!leaf)
         alignUp(@max(va_end, lr_bytes), 16)
     else if (va_end > 0)
@@ -1723,7 +1736,7 @@ fn emitFromAllocation(allocator: std.mem.Allocator, func: *const Function, caps:
                                 encode.mov(first_reg, incoming));
                         }
                     } else if (l.class == .fpr) {
-                        try code.append(allocator, if (vec) encode.ldrQ(first_reg, sp, @intCast(frame + incomingStackByteOff(caps, &apple_stack_off, p, l))) else encode.ldrFp(first_reg, sp, @intCast(frame + incomingStackByteOff(caps, &apple_stack_off, p, l)), false));
+                        try code.append(allocator, if (vec) encode.ldrQ(first_reg, sp, try frameOffset(frame + incomingStackByteOff(caps, &apple_stack_off, p, l))) else encode.ldrFp(first_reg, sp, try frameOffset(frame + incomingStackByteOff(caps, &apple_stack_off, p, l)), false));
                     } else {
                         try emitGprStackLoad(allocator, &code, first_reg, frame + incomingStackByteOff(caps, &apple_stack_off, p, l), caps, func, p);
                     }
@@ -1739,10 +1752,10 @@ fn emitFromAllocation(allocator: std.mem.Allocator, func: *const Function, caps:
                         }
                     } else if (l.class == .fpr) {
                         if (vec) {
-                            try code.append(allocator, encode.ldrQ(fp_spill_op[0], sp, @intCast(frame + incomingStackByteOff(caps, &apple_stack_off, p, l))));
+                            try code.append(allocator, encode.ldrQ(fp_spill_op[0], sp, try frameOffset(frame + incomingStackByteOff(caps, &apple_stack_off, p, l))));
                             try code.append(allocator, encode.strQ(fp_spill_op[0], sp, slot_off));
                         } else {
-                            try code.append(allocator, encode.ldrFp(fp_spill_op[0], sp, @intCast(frame + incomingStackByteOff(caps, &apple_stack_off, p, l)), false));
+                            try code.append(allocator, encode.ldrFp(fp_spill_op[0], sp, try frameOffset(frame + incomingStackByteOff(caps, &apple_stack_off, p, l)), false));
                             try code.append(allocator, encode.strFp(fp_spill_op[0], sp, slot_off, true));
                         }
                     } else {
@@ -1769,7 +1782,7 @@ fn emitFromAllocation(allocator: std.mem.Allocator, func: *const Function, caps:
                 // An incoming stack parameter that is also spilled: load from the caller's
                 // outgoing area into a scratch, then store to our spill slot.
                 if (l.class == .fpr) {
-                    try code.append(allocator, encode.ldrFp(fp_spill_op[0], sp, @intCast(frame + incomingStackByteOff(caps, &apple_stack_off, p, l)), false));
+                    try code.append(allocator, encode.ldrFp(fp_spill_op[0], sp, try frameOffset(frame + incomingStackByteOff(caps, &apple_stack_off, p, l)), false));
                     try code.append(allocator, encode.strFp(fp_spill_op[0], sp, slot_off, true));
                 } else {
                     try emitGprStackLoad(allocator, &code, spill_op[0], frame + incomingStackByteOff(caps, &apple_stack_off, p, l), caps, func, p);
@@ -1794,7 +1807,7 @@ fn emitFromAllocation(allocator: std.mem.Allocator, func: *const Function, caps:
             // its outgoing-argument area, now just below our frame. Load it into the
             // parameter's FP register. (A graphics shader with many scalarized varyings +
             // synthesized derivative gradient inputs can exceed the 8 FP arg registers.)
-            try code.append(allocator, encode.ldrFp(pr, sp, @intCast(frame + incomingStackByteOff(caps, &apple_stack_off, p, l)), false));
+            try code.append(allocator, encode.ldrFp(pr, sp, try frameOffset(frame + incomingStackByteOff(caps, &apple_stack_off, p, l)), false));
         } else {
             try emitGprStackLoad(allocator, &code, pr, frame + incomingStackByteOff(caps, &apple_stack_off, p, l), caps, func, p);
         }
