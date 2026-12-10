@@ -2207,3 +2207,203 @@ test "glsl: a runtime index into a local array is still refused" {
     ;
     try std.testing.expectError(error.Unsupported, glsl.compileShaderToSpirv(allocator, src, .vertex));
 }
+
+const instanced_vs =
+    \\attribute vec3 aPosition;
+    \\attribute vec3 aNormal;
+    \\attribute vec2 aUv;
+    \\uniform mat4 uViewProj;
+    \\uniform vec4 uUvRepeat;
+    \\uniform vec4 uInstance[512];
+    \\varying vec3 vNormal;
+    \\varying vec3 vWorld;
+    \\varying vec2 vUv;
+    \\varying vec3 vColor;
+    \\void main() {
+    \\    int i = gl_InstanceIndex * 4;
+    \\    vec4 r0 = uInstance[i];
+    \\    vec4 r1 = uInstance[i + 1];
+    \\    vec4 r2 = uInstance[i + 2];
+    \\    vec4 p = vec4(aPosition, 1.0);
+    \\    vec3 world = vec3(dot(r0, p), dot(r1, p), dot(r2, p));
+    \\    vNormal = vec3(dot(r0.xyz, aNormal), dot(r1.xyz, aNormal), dot(r2.xyz, aNormal));
+    \\    vWorld = world;
+    \\    vUv = aUv * uUvRepeat.xy;
+    \\    vColor = uInstance[i + 3].rgb;
+    \\    gl_Position = uViewProj * vec4(world, 1.0);
+    \\}
+;
+
+/// Position (4 floats) followed by the four varyings at locations 0 to 3 (4 floats each).
+const vertex_out_len = 4 + 4 * 4;
+
+/// Like `runVertexPosition` for a shader with eight scalar attribute inputs. Every
+/// `out_attr` store lands at `(slot - 0x70) / 4` floats in the output buffer.
+fn runVertexAttrs(allocator: std.mem.Allocator, src: []const u8, instance: i32, attrs: [8]f32, block: []const f32, out: *[vertex_out_len]f32) !void {
+    const words = try glsl.compileShaderToSpirv(allocator, src, .vertex);
+    defer allocator.free(words);
+    var func = try spirv.lowerModule(allocator, words);
+    defer func.deinit();
+    try redirectOutputs(allocator, &func);
+    var buf = try native.jitFunction(allocator, &func);
+    defer buf.deinit();
+    const Fn = *const fn (i32, f32, f32, f32, f32, f32, f32, f32, f32, [*]const f32, [*]f32) callconv(.c) void;
+    @memset(out, 0);
+    buf.entry(Fn, 0)(instance, attrs[0], attrs[1], attrs[2], attrs[3], attrs[4], attrs[5], attrs[6], attrs[7], block.ptr, out);
+}
+
+fn redirectOutputs(allocator: std.mem.Allocator, func: *ir.function.Function) !void {
+    const entry: ir.function.Block = @fromBackingInt(0);
+    const ptr_ty = try func.types.intern(.{ .ptr = .global });
+    const outbuf = try func.appendBlockParam(entry, ptr_ty);
+    for (0..func.blockCount()) |bi| {
+        const b: ir.function.Block = @fromBackingInt(@intCast(bi));
+        const snapshot = try allocator.dupe(ir.function.Inst, func.blockInsts(b));
+        defer allocator.free(snapshot);
+        var rewritten: std.ArrayList(ir.function.Inst) = .empty;
+        defer rewritten.deinit(allocator);
+        for (snapshot) |inst| {
+            const opcode = func.opcode(inst);
+            if (opcode == .store) {
+                var it = func.attributesOf(.{ .value = opcode.store.ptr });
+                while (it.next()) |attr| switch (attr) {
+                    .custom => |c| if (std.mem.eql(u8, c.key, "out_attr")) {
+                        const slot: usize = @intCast(c.value.int);
+                        const addr = try func.createInst(ptr_ty, .{ .arith_imm = .{ .op = .add, .lhs = outbuf, .imm = @intCast((slot - 0x70) / 4 * 4) } });
+                        try rewritten.append(allocator, func.definingInst(addr).?);
+                        func.opcodeMut(inst).* = .{ .store = .{ .value = opcode.store.value, .ptr = addr } };
+                    },
+                    else => {},
+                };
+            }
+            try rewritten.append(allocator, inst);
+        }
+        try func.setBlockInsts(b, rewritten.items);
+    }
+}
+
+test "glsl: an instanced vertex shader with attributes, matrices and a 512 vec4 array" {
+    if (@import("builtin").cpu.arch != .aarch64) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+
+    // uViewProj at floats 0..15, uUvRepeat at 16..19, uInstance at 20..2067.
+    var block: [20 + 2048]f32 = undefined;
+    for (&block, 0..) |*f, i| f.* = @floatFromInt(i % 13 + 1);
+    const vp = block[0..16];
+    for (vp, 0..) |*f, i| f.* = if (i % 5 == 0) 2 else @floatFromInt(i % 3);
+    block[16] = 3;
+    block[17] = 5;
+
+    const attrs = [8]f32{ 0.5, -1.5, 2, 0.25, 0.75, -1, 0.5, 4 };
+    for ([_]i32{ 0, 1, 7, 127 }) |instance| {
+        const base: usize = 20 + @as(usize, @intCast(instance)) * 16;
+        const r = block[base..][0..16];
+        const p = [4]f32{ attrs[0], attrs[1], attrs[2], 1 };
+        const n = [3]f32{ attrs[3], attrs[4], attrs[5] };
+        var world: [3]f32 = undefined;
+        var normal: [3]f32 = undefined;
+        for (0..3) |row| {
+            const v = r[row * 4 ..][0..4];
+            world[row] = v[0] * p[0] + v[1] * p[1] + v[2] * p[2] + v[3] * p[3];
+            normal[row] = v[0] * n[0] + v[1] * n[1] + v[2] * n[2];
+        }
+        var want: [vertex_out_len]f32 = @splat(0);
+        for (0..4) |row| {
+            want[row] = vp[row] * world[0] + vp[4 + row] * world[1] + vp[8 + row] * world[2] + vp[12 + row];
+        }
+        @memcpy(want[4..7], &normal);
+        @memcpy(want[8..11], &world);
+        want[12] = attrs[6] * 3;
+        want[13] = attrs[7] * 5;
+        @memcpy(want[16..19], r[12..15]);
+
+        var got: [vertex_out_len]f32 = undefined;
+        try runVertexAttrs(allocator, instanced_vs, instance, attrs, &block, &got);
+        try std.testing.expectEqualSlices(f32, &want, &got);
+    }
+}
+
+test "glsl: a 512 vec4 uniform array read with a constant index" {
+    if (@import("builtin").cpu.arch != .aarch64) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const src =
+        \\attribute vec3 aPosition;
+        \\uniform mat4 uViewProj;
+        \\uniform vec4 uInstance[512];
+        \\void main() {
+        \\    gl_Position = uViewProj * vec4(aPosition, 1.0) + uInstance[2] * 0.5;
+        \\}
+    ;
+    var block: [16 + 2048]f32 = undefined;
+    for (&block, 0..) |*f, i| f.* = @floatFromInt(i % 11);
+    const words = try glsl.compileShaderToSpirv(allocator, src, .vertex);
+    defer allocator.free(words);
+    var func = try spirv.lowerModule(allocator, words);
+    defer func.deinit();
+    try redirectOutputs(allocator, &func);
+    var buf = try native.jitFunction(allocator, &func);
+    defer buf.deinit();
+    const Fn = *const fn (f32, f32, f32, [*]const f32, [*]f32) callconv(.c) void;
+    var got: [4]f32 = undefined;
+    buf.entry(Fn, 0)(1, 2, 3, &block, &got);
+    for (0..4) |row| {
+        const want = block[row] * 1 + block[4 + row] * 2 + block[8 + row] * 3 + block[12 + row] + block[16 + 8 + row] * 0.5;
+        try std.testing.expectEqual(want, got[row]);
+    }
+}
+
+test "glsl: a failed attempt frees the attribute names" {
+    const allocator = std.testing.allocator;
+    const src =
+        \\attribute vec3 aPosition;
+        \\void main() {
+        \\    float a[4];
+        \\    a[0] = 1.0;
+        \\    gl_Position = vec4(aPosition, a[gl_InstanceIndex]);
+        \\}
+    ;
+    try std.testing.expectError(error.Unsupported, glsl.compileShaderToSpirv(allocator, src, .vertex));
+    var shader = try glsl.compileShaderWithLayout(allocator, instanced_vs, .vertex);
+    shader.deinit(allocator);
+}
+
+test "glsl: a uniform component that only feeds an output is still loaded" {
+    if (@import("builtin").cpu.arch != .aarch64) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const src =
+        \\uniform vec4 uColor;
+        \\uniform vec4 uUnused[300];
+        \\void main() { gl_Position = vec4(uColor.xyz, uUnused[1].y * 0.0 + 1.0); }
+    ;
+    var block: [4 + 1200]f32 = @splat(0);
+    block[0..4].* = .{ 3, 5, 7, 9 };
+    const words = try glsl.compileShaderToSpirv(allocator, src, .vertex);
+    defer allocator.free(words);
+    var func = try spirv.lowerModule(allocator, words);
+    defer func.deinit();
+    try redirectOutputs(allocator, &func);
+    var buf = try native.jitFunction(allocator, &func);
+    defer buf.deinit();
+    var got: [4]f32 = undefined;
+    buf.entry(*const fn ([*]const f32, [*]f32) callconv(.c) void, 0)(&block, &got);
+    try std.testing.expectEqual([4]f32{ 3, 5, 7, 1 }, got);
+}
+
+test "glsl: thousands of live uniform floats fail the aarch64 compile instead of panicking" {
+    if (@import("builtin").cpu.arch != .aarch64) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const src =
+        \\uniform float u[2200];
+        \\void main() {
+        \\    float s = 0.0;
+        \\    for (int i = 0; i < 2200; i++) s += u[i] * float(i);
+        \\    gl_Position = vec4(s);
+        \\}
+    ;
+    const words = try glsl.compileShaderToSpirv(allocator, src, .vertex);
+    defer allocator.free(words);
+    var func = try spirv.lowerModule(allocator, words);
+    defer func.deinit();
+    try redirectOutputs(allocator, &func);
+    try std.testing.expectError(error.Unsupported, native.jitFunction(allocator, &func));
+}

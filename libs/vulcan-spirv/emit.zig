@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const ir = @import("vulcan-ir");
+const opt = @import("vulcan-opt");
 const binary = @import("binary.zig");
 const op = @import("opcodes.zig");
 
@@ -451,10 +452,19 @@ const Emitter = struct {
         return null;
     }
 
-    /// Load each push-constant uniform float into its parameter (AccessChain + Load).
+    /// Load each push-constant uniform float into its parameter (AccessChain + Load). A
+    /// parameter that nothing reads gets no load, so a large uniform array that the shader
+    /// reads in part does not cost one live value per element.
     fn emitUniformLoads(self: *Emitter, sc: ShaderBlockCtx, params: []const Value) Error!void {
+        const uses = try self.allocator.alloc(u32, self.func.valueCount());
+        defer self.allocator.free(uses);
+        opt.dce.countUses(self.func, uses);
+        for (sc.outputs) |rec| for (rec.output.components) |c| {
+            uses[@backingInt(c)] += 1;
+        };
         var j: u32 = 0;
         while (j < sc.uniform_members.len) : (j += 1) {
+            if (uses[@backingInt(params[sc.uniform_base + j])] == 0) continue;
             const idx = try self.indexConstId(sc.uniform_members[j]);
             const ptr = self.fresh();
             try self.emit(&self.body, op.AccessChain, &.{ sc.pc_float_ptr, ptr, sc.pc_var, idx });
