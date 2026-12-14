@@ -465,7 +465,6 @@ fn fuzzF2(src: []const u8, seed: u64) !void {
 
     for (0..fuzz_n) |i| {
         if (@as(i64, nbits[i]) != cres[i] or @as(i64, nbits[i]) != jres[i] or nbits[i] != wbits[i]) {
-            std.debug.print("\nfuzzF divergence on f({e}, {e}): native=0x{x} C=0x{x} JS=0x{x} wasm=0x{x}\n", .{ aa[i], bb[i], nbits[i], cres[i], jres[i], wbits[i] });
             return error.FuzzDivergence;
         }
     }
@@ -519,7 +518,6 @@ fn fuzz2(src: []const u8, seed: u64) !void {
     try std.testing.expectEqual(@as(usize, fuzz_n), jres.len);
     for (0..fuzz_n) |i| {
         if (nres[i] != cres[i] or nres[i] != jres[i] or nres[i] != wres[i]) {
-            std.debug.print("\nfuzz divergence on f({d}, {d}): native={d} C={d} JS={d} wasm={d}\n", .{ aa[i], bb[i], nres[i], cres[i], jres[i], wres[i] });
             return error.FuzzDivergence;
         }
     }

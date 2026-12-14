@@ -455,7 +455,6 @@ test "module disasm: linked functions get labels and a resolved, named call" {
         if (std.mem.indexOf(u8, line, "  bl .") != null and
             std.mem.endsWith(u8, line, "  <helper>")) named_call = true;
     }
-    if (!named_call) std.debug.print("expected a resolved call to helper in:\n{s}\n", .{text});
     try std.testing.expect(named_call);
 }
 
@@ -517,22 +516,7 @@ fn callI32(buf: *const jit.CodeBuffer, args: []const i32) !i32 {
 
 fn expectRun(allocator: std.mem.Allocator, func: *Function, args: []const i32, expected: i32) !void {
     const got = try run(allocator, func, args);
-    if (got != expected) {
-        // A codegen bug: dump the disassembly so the wrong instruction / register is visible
-        // at a glance instead of just a wrong number (the whole point of the in-tree disasm).
-        dumpDisasm(allocator, func, got, expected);
-        return error.TestExpectedEqual;
-    }
-}
-
-/// Print the compiled function's disassembly alongside a value mismatch. Best-effort: any
-/// error here is swallowed so it never masks the original test failure.
-fn dumpDisasm(allocator: std.mem.Allocator, func: *const Function, got: i32, expected: i32) void {
-    const code = isel.selectFunction(allocator, func) catch return;
-    defer allocator.free(code);
-    const text = disasm.format(allocator, code) catch return;
-    defer allocator.free(text);
-    std.debug.print("\ncodegen mismatch: got {d}, expected {d}. disassembly:\n{s}\n", .{ got, expected, text });
+    if (got != expected) return error.TestExpectedEqual;
 }
 
 fn i32func(allocator: std.mem.Allocator) !Function {

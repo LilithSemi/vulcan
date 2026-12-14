@@ -1992,7 +1992,7 @@ test "verify rejects each broken atomic operand shape" {
         .{ .text = "fn {\n  block0(v0: ptr, v1: i32, v2: i64):\n    let v3 = atomic_rmw compare_exchange device seq_cst v0, v1, v2\n    ret v3\n}", .ok = false },
     };
 
-    for (cases, 0..) |c, i| {
+    for (cases) |c| {
         var func = parse(allocator, c.text) catch |err| {
             // The `add` with a trailing operand is refused by the parser, which is a
             // stricter answer than the verifier's and just as correct.
@@ -2007,7 +2007,6 @@ test "verify rejects each broken atomic operand shape" {
             try std.testing.expect(diags.ok());
         } else {
             std.testing.expect(!diags.ok()) catch |err| {
-                std.debug.print("case {d} verified clean but should not have\n", .{i});
                 return err;
             };
         }

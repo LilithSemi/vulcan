@@ -96,10 +96,6 @@ fn expectSame(program: []const u32) !void {
     // Register zero is left out: it reads zero either way and neither side keeps it.
     for (1..32) |which| {
         if (model.x[which] == state.x[which]) continue;
-        std.debug.print(
-            "register x{d}: the model says {x}, the compiled code says {x}\n",
-            .{ which, model.x[which], state.x[which] },
-        );
         return error.TestExpectedEqual;
     }
     try std.testing.expectEqualSlices(u32, &model_memory, &native_memory);
@@ -141,10 +137,6 @@ fn expectSameAcross(program: []const u32) !void {
 
     for (1..32) |which| {
         if (model.x[which] == state.x[which]) continue;
-        std.debug.print(
-            "register x{d}: the model says {x}, the compiled code says {x}\n",
-            .{ which, model.x[which], state.x[which] },
-        );
         return error.TestExpectedEqual;
     }
     try std.testing.expectEqualSlices(u32, &model_memory, &native_memory);
@@ -178,19 +170,11 @@ fn expectSameLanes(program: []const u32, lanes: u8) !void {
 
     for (1..32) |which| {
         if (model.x[which] == state.x[which]) continue;
-        std.debug.print(
-            "register x{d}: the model says {x}, the compiled code says {x}\n",
-            .{ which, model.x[which], state.x[which] },
-        );
         return error.TestExpectedEqual;
     }
     for (0..32) |reg| {
         for (0..lanes) |lane| {
             if (model.v[reg][lane] == state.v[reg][lane]) continue;
-            std.debug.print(
-                "lane {d} of v{d}: the model says {x}, the compiled code says {x}\n",
-                .{ lane, reg, model.v[reg][lane], state.v[reg][lane] },
-            );
             return error.TestExpectedEqual;
         }
     }

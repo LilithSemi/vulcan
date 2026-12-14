@@ -612,7 +612,6 @@ test "each compressed halfword decodes to the same instruction as the original w
     };
     for (words) |w| {
         const h = tryCompress(w) orelse {
-            std.debug.print("did not compress: 0x{x:0>8}\n", .{w});
             return error.NotCompressed;
         };
         const full = try disasm.one(a, w);
@@ -637,7 +636,6 @@ test "control transfers compress to c.j / c.beqz / c.bnez and decode identically
     };
     for (cases) |c| {
         const h = compressBranch(c.w, c.disp) orelse {
-            std.debug.print("branch did not compress: 0x{x:0>8}\n", .{c.w});
             return error.NotCompressed;
         };
         const full = try disasm.one(a, c.w);

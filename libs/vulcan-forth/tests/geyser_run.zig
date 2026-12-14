@@ -44,7 +44,6 @@ const Io = struct {
 pub fn run(allocator: std.mem.Allocator, source: []const u8) !Result {
     var diag: forth.Diagnostic = .{};
     var program = forth.compile(allocator, source, &diag) catch |err| {
-        std.debug.print("compile error: {s}\n", .{diag.message()});
         return err;
     };
     defer program.deinit();

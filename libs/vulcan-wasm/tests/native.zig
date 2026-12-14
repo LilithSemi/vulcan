@@ -1587,7 +1587,6 @@ fn diffGlslF32(allocator: std.mem.Allocator, src: []const u8, name: []const u8, 
     const wasm_result = try inst.call1(f32, f32, name, x);
 
     std.testing.expectEqual(native_result, wasm_result) catch |e| {
-        std.debug.print("\ndiff {s}({d}): native={d} wasm={d}\n", .{ name, x, native_result, wasm_result });
         return e;
     };
 }
@@ -1613,7 +1612,6 @@ fn diffGlslF2I(allocator: std.mem.Allocator, src: []const u8, name: []const u8, 
     const wasm_result = try inst.call1(i32, f32, name, x);
 
     std.testing.expectEqual(native_result, wasm_result) catch |e| {
-        std.debug.print("\ndiff {s}({d}): native={d} wasm={d}\n", .{ name, x, native_result, wasm_result });
         return e;
     };
 }
@@ -1649,7 +1647,6 @@ fn diffGlslI32(allocator: std.mem.Allocator, src: []const u8, name: []const u8, 
     const wasm_result = try inst.call1(i32, i32, name, x);
 
     std.testing.expectEqual(native_result, wasm_result) catch |e| {
-        std.debug.print("\ndiff {s}({d}): native={d} wasm={d}\n", .{ name, x, native_result, wasm_result });
         return e;
     };
 }
@@ -2331,7 +2328,6 @@ fn diffIRModule(allocator: std.mem.Allocator, funcs: []const native.ModuleFuncti
     const w = try inst.call1(i32, i32, entry, arg);
 
     std.testing.expectEqual(nat, w) catch |e| {
-        std.debug.print("\ndiffIR {s}({d}): native={d} wasm={d}\n", .{ entry, arg, nat, w });
         return e;
     };
 }

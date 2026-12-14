@@ -237,7 +237,6 @@ fn runVpuImage(io: std.Io, allocator: std.mem.Allocator, image: Image) ![32]u8 {
     defer allocator.free(result.stderr);
 
     const dump = tmp.dir.readFileAlloc(io, "out.bin", allocator, .limited(64)) catch {
-        std.debug.print("sw-sysemu produced no dump. term={any}\nstdout:\n{s}\nstderr:\n{s}\n", .{ result.term, result.stdout, result.stderr });
         return error.BackendFailed;
     };
     defer allocator.free(dump);
@@ -962,7 +961,6 @@ fn runMatmulImage(io: std.Io, allocator: std.mem.Allocator, image: MatmulImage) 
     defer allocator.free(result.stderr);
 
     const dump = tmp.dir.readFileAlloc(io, "out.bin", allocator, .limited(4 << 20)) catch {
-        std.debug.print("sw-sysemu produced no dump. term={any}\nstdout:\n{s}\nstderr:\n{s}\n", .{ result.term, result.stdout, result.stderr });
         return error.BackendFailed;
     };
     errdefer allocator.free(dump);
@@ -3938,7 +3936,6 @@ fn runKernelImage(
     defer allocator.free(result.stderr);
 
     const dump = tmp.dir.readFileAlloc(io, "out.bin", allocator, .limited(4 << 20)) catch {
-        std.debug.print("sw-sysemu produced no dump. term={any}\nstdout:\n{s}\nstderr:\n{s}\n", .{ result.term, result.stdout, result.stderr });
         return error.BackendFailed;
     };
     errdefer allocator.free(dump);
@@ -4077,7 +4074,6 @@ test "et-soc kernel: eight minions each find their own thread_id_x" {
     for (0..16) |i| {
         const expected: u32 = if (i % 2 == 0 and i < 16) @intCast(i + 100) else 0;
         std.testing.expectEqual(expected, out[i]) catch |e| {
-            std.debug.print("slot {d}: expected {d}, got {d}\n", .{ i, expected, out[i] });
             return e;
         };
     }
@@ -4149,7 +4145,6 @@ test "et-soc kernel: a data-parallel kernel over two buffers runs on eight minio
     for (0..16) |i| {
         const expected: u32 = if (i % 2 == 0) input[i] * 2 else 0;
         std.testing.expectEqual(expected, out[i]) catch |e| {
-            std.debug.print("slot {d}: expected {d}, got {d}\n", .{ i, expected, out[i] });
             return e;
         };
     }
@@ -4327,7 +4322,6 @@ fn expectSplitTrace(out: []const u32, extent: [3]u32) !void {
         for (want, 0..) |v, i| {
             const expected: u32 = v + @as(u32, @intCast(10 + i * 10));
             std.testing.expectEqual(expected, out[at + i]) catch |e| {
-                std.debug.print("linear {d} axis {d}: expected {d}, got {d}\n", .{ linear, i, expected, out[at + i] });
                 return e;
             };
         }

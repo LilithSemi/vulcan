@@ -5370,7 +5370,7 @@ test "the warp model decodes every word this backend can emit" {
         rv.vsuxei32_m(.v1, .x0, .v4),
     };
 
-    for (words, 0..) |w, i| {
+    for (words) |w| {
         var data: [64]u32 = @splat(0);
         var mem: warp.Memory = .{ .base = data_base, .words = &data };
         var one: warp.Warp = .{ .hart_id = 0, .hart_count = 1, .lanes = 4 };
@@ -5381,7 +5381,6 @@ test "the warp model decodes every word this backend can emit" {
         one.v[0] = @splat(0xFFFF_FFFF);
         const program = [_]u32{ w, glacier.encode.ebreak };
         _ = warp.run(&program, &mem, &one, 8) catch |e| {
-            std.debug.print("word {d} of {d}, {x:0>8}, was not decoded: {any}\n", .{ i, words.len, w, e });
             return e;
         };
     }
@@ -6662,7 +6661,6 @@ test "the generated rasteriser keeps a fragment body's own branch with hardware 
             defer f.deinit();
             var why: glacier.isel.Refusal = .{};
             const code = glacier.isel.compileFragmentRasterExplained(allocator, &f, .{ .profile = .@"gc1.n", .raster_records = if (record_mode) .{ .coverage = true, .scissor = true } else null }, &why) catch |e| {
-                std.debug.print("REFUSED {any}: {s} on {s} block {d} index {d}\n", .{ e, why.reason, why.opcode, why.block, why.index });
                 return e;
             };
             defer allocator.free(code);
@@ -6744,7 +6742,6 @@ test "the generated rasteriser leaves a discarded fragment alone and paints the 
         defer f.deinit();
         var why: glacier.isel.Refusal = .{};
         const code = glacier.isel.compileFragmentRasterExplained(allocator, &f, .{ .profile = .@"gc1.n", .raster_records = if (record_mode) .{ .coverage = true, .scissor = true } else null }, &why) catch |e| {
-            std.debug.print("REFUSED {any}: {s} on {s} block {d} index {d}\n", .{ e, why.reason, why.opcode, why.block, why.index });
             return e;
         };
         defer allocator.free(code);
@@ -7376,5 +7373,4 @@ test "empty-span guards preserve depth discard and multiwarp raster output" {
         }
     }
     try std.testing.expect(writes > 0 and unchanged > 0);
-    std.debug.print("empty-span-differential cases=108 writes={d} unchanged={d} exact=true\n", .{ writes, unchanged });
 }

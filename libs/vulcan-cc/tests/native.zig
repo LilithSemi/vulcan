@@ -90,7 +90,6 @@ fn oracleRunStd(io: std.Io, allocator: std.mem.Allocator, source: []const u8, he
     defer allocator.free(compiled.stdout);
     defer allocator.free(compiled.stderr);
     if (compiled.term != .exited or compiled.term.exited != 0) {
-        std.debug.print("cc failed:\n{s}\n--- source ---\n{s}\n", .{ compiled.stderr, program });
         return error.CompileFailed;
     }
 
@@ -148,7 +147,6 @@ fn oracleRunFloat(io: std.Io, allocator: std.mem.Allocator, source: []const u8, 
     defer allocator.free(compiled.stdout);
     defer allocator.free(compiled.stderr);
     if (compiled.term != .exited or compiled.term.exited != 0) {
-        std.debug.print("cc failed:\n{s}\n--- source ---\n{s}\n", .{ compiled.stderr, program });
         return error.CompileFailed;
     }
 
@@ -262,9 +260,6 @@ fn verifyModule(allocator: std.mem.Allocator, mod: *const cc.Module) !void {
     for (mod.funcs) |*nf| {
         var diags = try ir.verify.verify(allocator, &nf.func, .low);
         defer diags.deinit();
-        if (!diags.ok()) {
-            std.debug.print("verify failed for `{s}`: {any}\n", .{ nf.name, diags.items() });
-        }
         try std.testing.expect(diags.ok());
     }
 }
@@ -383,14 +378,12 @@ fn expectAgreesBits(source: []const u8, args: []const i32, ret_bits: u16) !void 
     defer allocator.free(got);
 
     std.testing.expectEqualStrings(oracle, got) catch |err| {
-        std.debug.print("mismatch: source=\n{s}\noracle={s} got={s}\n", .{ source, oracle, got });
         return err;
     };
 
     const got_opt = try frontendRunOpt(allocator, source, args);
     defer allocator.free(got_opt);
     std.testing.expectEqualStrings(oracle, got_opt) catch |err| {
-        std.debug.print("OPT mismatch: source=\n{s}\noracle={s} got_opt={s}\n", .{ source, oracle, got_opt });
         return err;
     };
 }
@@ -417,14 +410,12 @@ fn expectAgreesGnu99(source: []const u8, args: []const i32) !void {
     const got = try frontendRun(allocator, source, args);
     defer allocator.free(got);
     std.testing.expectEqualStrings(oracle, got) catch |err| {
-        std.debug.print("mismatch: source=\n{s}\noracle={s} got={s}\n", .{ source, oracle, got });
         return err;
     };
 
     const got_opt = try frontendRunOpt(allocator, source, args);
     defer allocator.free(got_opt);
     std.testing.expectEqualStrings(oracle, got_opt) catch |err| {
-        std.debug.print("OPT mismatch: source=\n{s}\noracle={s} got_opt={s}\n", .{ source, oracle, got_opt });
         return err;
     };
 }
@@ -448,14 +439,12 @@ fn expectAgreesFloatKind(source: []const u8, args: []const i32, is_double: bool)
     const got = try frontendRun(allocator, source, args);
     defer allocator.free(got);
     std.testing.expectEqualStrings(oracle, got) catch |err| {
-        std.debug.print("mismatch: source=\n{s}\noracle={s} got={s}\n", .{ source, oracle, got });
         return err;
     };
 
     const got_opt = try frontendRunOpt(allocator, source, args);
     defer allocator.free(got_opt);
     std.testing.expectEqualStrings(oracle, got_opt) catch |err| {
-        std.debug.print("OPT mismatch: source=\n{s}\noracle={s} got_opt={s}\n", .{ source, oracle, got_opt });
         return err;
     };
 }
@@ -508,14 +497,12 @@ fn expectAgreesPPBits(source: []const u8, headers: []const HeaderFile, args: []c
     const got = try frontendRunPP(allocator, source, args, pp);
     defer allocator.free(got);
     std.testing.expectEqualStrings(oracle, got) catch |err| {
-        std.debug.print("mismatch: source=\n{s}\noracle={s} got={s}\n", .{ source, oracle, got });
         return err;
     };
 
     const got_opt = try frontendRunOptPP(allocator, source, args, pp);
     defer allocator.free(got_opt);
     std.testing.expectEqualStrings(oracle, got_opt) catch |err| {
-        std.debug.print("OPT mismatch: source=\n{s}\noracle={s} got_opt={s}\n", .{ source, oracle, got_opt });
         return err;
     };
 }

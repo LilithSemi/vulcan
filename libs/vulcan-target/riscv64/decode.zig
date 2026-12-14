@@ -1236,11 +1236,9 @@ fn expectAgreesWithDisasm(value: u32) !void {
     const text = try disasm.one(std.testing.allocator, value);
     defer std.testing.allocator.free(text);
     const expected = parseText(text) catch |err| {
-        std.debug.print("word 0x{x:0>8} renders as \"{s}\"\n", .{ value, text });
         return err;
     };
     const got = try decodeWord(value);
-    errdefer std.debug.print("word 0x{x:0>8} renders as \"{s}\"\n", .{ value, text });
     try std.testing.expectEqual(Decoded{
         .op = expected.op,
         .len = 4,
@@ -1516,12 +1514,10 @@ fn expectCompressedAgreesWithDisasm(half: u16, unlisted: *usize) !void {
     const text = try disasm.oneCompressed(std.testing.allocator, half);
     defer std.testing.allocator.free(text);
     const got = try decodeHalf(half);
-    errdefer std.debug.print("half 0x{x:0>4} renders as \"{s}\"\n", .{ half, text });
 
     if (text.len == 0 or got.op == .unknown) {
         try std.testing.expectEqual(Decoded{ .op = .unknown, .len = 2 }, got);
         if (!reservedCompressed(half)) {
-            std.debug.print("unlisted reserved half 0x{x:0>4}\n", .{half});
             unlisted.* += 1;
         }
         return;
@@ -1570,7 +1566,6 @@ fn expectedCluiField(half: u16) ?u32 {
 /// twelve and sign extended, so the low twenty bits of `imm >> 12` are the model's field.
 fn expectCluiAgreesWithModel(half: u16) !void {
     const got = try decodeHalf(half);
-    errdefer std.debug.print("c.lui half 0x{x:0>4}\n", .{half});
     const field = expectedCluiField(half) orelse {
         try std.testing.expectEqual(Decoded{ .op = .unknown, .len = 2 }, got);
         return;
@@ -1602,7 +1597,6 @@ test "every compressed halfword agrees with the disassembler" {
 fn expectSameAsWide(word: u32, half: u16) !void {
     var wide = try decodeWord(word);
     const narrow = try decodeHalf(half);
-    errdefer std.debug.print("word 0x{x:0>8} and half 0x{x:0>4}\n", .{ word, half });
     // The specification expands `c.mv` to `add`, while the compressor also takes `addi rd, rs, 0`.
     if (wide.op == .addi and wide.imm == 0 and wide.rs1 != 0 and narrow.op == .add) {
         const source = wide.rs1;
@@ -2206,7 +2200,6 @@ test "words assembled by llvm for F and D decode to the expected fields" {
         .{ .word = 0x68c5a543, .want = fpWant(.fmadd_s, 2, 12, 13) },
     };
     for (cases) |case| {
-        errdefer std.debug.print("word 0x{x:0>8}\n", .{case.word});
         try std.testing.expectEqual(case.want, try decodeWord(case.word));
     }
 }
@@ -2228,7 +2221,6 @@ test "a conversion decodes only for the rs2 values the specification assigns" {
         for (0..32) |value| {
             const field: u5 = @intCast(value);
             const word = rType(group.f7, 0b111, opcode_op_fp, 10, 11, field);
-            errdefer std.debug.print("funct7 0b{b:0>7} rs2 {d}\n", .{ group.f7, field });
             const want = if (field < 4) group.ops[field] else null;
             if (want) |op| {
                 try std.testing.expectEqual(Decoded{ .op = op, .len = 4, .rd = 10, .rs1 = 11, .rm = 7 }, try decodeWord(word));
@@ -2252,7 +2244,6 @@ test "fsqrt, fclass and the moves decode only with rs2 zero" {
         .{ .f7 = 0b1111001, .f3 = 0b000, .op = .fmv_d_x },
     };
     for (cases) |case| {
-        errdefer std.debug.print("{s}\n", .{@tagName(case.op)});
         try std.testing.expectEqual(case.op, (try decodeWord(rType(case.f7, case.f3, opcode_op_fp, 10, 11, 0))).op);
         for (1..32) |value| {
             const word = rType(case.f7, case.f3, opcode_op_fp, 10, 11, @intCast(value));
@@ -2276,7 +2267,6 @@ test "a reserved rounding mode decodes as unknown and the rest reach rm" {
         for (0..8) |value| {
             const mode: u3 = @intCast(value);
             const word = rType(entry.f7, mode, opcode_op_fp, 10, 11, entry.rs2);
-            errdefer std.debug.print("{s} rm {d}\n", .{ @tagName(entry.op), mode });
             const got = try decodeWord(word);
             if (mode == 5 or mode == 6) {
                 try std.testing.expectEqual(unknown, got);
@@ -2435,14 +2425,12 @@ test "float arithmetic, fused and compare words agree with the disassembler" {
 fn expectRendersAs(word: u32, op: Op, want: []const u8) !void {
     const text = try disasm.one(std.testing.allocator, word);
     defer std.testing.allocator.free(text);
-    errdefer std.debug.print("word 0x{x:0>8} renders as \"{s}\"\n", .{ word, text });
     try std.testing.expectEqualStrings(want, text);
     try std.testing.expectEqual(op, (try decodeWord(word)).op);
 }
 
 fn expectFiles(op: Op, rd: Files.File, rs1: Files.File, rs2: Files.File) !void {
     const got = files(op);
-    errdefer std.debug.print("operation {s}\n", .{@tagName(op)});
     try std.testing.expectEqual(rd, got.rd);
     try std.testing.expectEqual(rs1, got.rs1);
     try std.testing.expectEqual(rs2, got.rs2);

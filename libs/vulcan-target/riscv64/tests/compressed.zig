@@ -83,7 +83,6 @@ fn runWords(allocator: std.mem.Allocator, code: []const u32, args: []const i64, 
     return switch (run.term) {
         .exited => |ec| ec,
         else => {
-            std.debug.print("qemu term: {any}\nstderr: {s}\n", .{ run.term, run.stderr });
             return error.BackendFailed;
         },
     };
@@ -611,7 +610,6 @@ test "qemu-riscv: a diverse corpus runs identically compressed and fixed-width" 
         }
         const got_f = try runUnder(allocator, ff, c.args, riscv64.Features.rv64g);
         std.testing.expectEqual(c.expected, got_c) catch |e| {
-            std.debug.print("case '{s}' compressed gave {d}, expected {d}\n", .{ c.name, got_c, c.expected });
             return e;
         };
         try std.testing.expectEqual(c.expected, got_f); // fixed-width sanity

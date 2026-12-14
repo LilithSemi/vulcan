@@ -184,7 +184,6 @@ fn pixel(pixels: *const [target_bytes]u8, x: u32, y: u32) [4]u8 {
 fn expectNear(expected: [4]u8, actual: [4]u8, tolerance: u8) !void {
     for (expected, actual) |e, a| {
         if (@abs(@as(i16, e) - @as(i16, a)) > tolerance) {
-            std.debug.print("expected {any}, found {any}\n", .{ expected, actual });
             return error.TestExpectedEqual;
         }
     }

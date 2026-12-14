@@ -1047,7 +1047,6 @@ pub fn lowerModuleFor(allocator: std.mem.Allocator, words: []const u32, opts: Op
             // kernel reaches for, and no target here has a region to put it in yet. Saying so is
             // the point: falling through left the variable with no value, and the first reader of
             // it reported a MALFORMED MODULE, which sends the author to a shader that is correct.
-            std.debug.print("Vulcan unsupported variable storage class: id={d} class={d} type={d}\n", .{ id, class, var_type[id] });
             return error.Unsupported;
         }
     }
@@ -1190,7 +1189,6 @@ fn lowerFunction(allocator: std.mem.Allocator, func: *Function, module: *Module,
     var diagnostic_opcode: u32 = 0;
     var diagnostic_operands: []const u32 = &.{};
     var diagnostic_phase: []const u8 = "function setup";
-    errdefer std.debug.print("Vulcan lowerFunction failed in {s}, near body instruction {d}, opcode {d}, operands={any}\n", .{ diagnostic_phase, diagnostic_index, diagnostic_opcode, diagnostic_operands });
     const value_of = try allocator.alloc(?Value, bound);
     defer allocator.free(value_of);
     @memset(value_of, null);

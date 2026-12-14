@@ -1147,8 +1147,7 @@ fn runNormalizedSamplingWithNullability(separate: bool, explicit_lod: bool, dyna
     one.launch_args[0] = data_base;
     one.launch_args[1] = data_base + input_word * 4;
     one.launch_args[2] = data_base + output_word * 4;
-    const sample_steps = try warp.run(code, &mem, &one, 200_000);
-    std.debug.print("sample-cost mode={d} format={d} filters={d},{d} words={d} steps={d}\n", .{ address_mode_u, sampler_format, filters[0], filters[1], code.len, sample_steps });
+    _ = try warp.run(code, &mem, &one, 200_000);
     for (0..4) |lane| {
         const fragment = 4 + lane;
         const output = output_word + fragment * (glacier.isel.fragment_output_stride / 4);
@@ -3664,7 +3663,6 @@ test "SPIR-V scalar and vector pow run on Glacier with runtime exponents" {
             var mem: warp.Memory = .{ .base = data_base, .words = &data, .scratch = .{ .base = data_base + 128, .stride = scratch_bytes, .harts = 1 } };
             var one: warp.Warp = .{ .hart_id = 0, .hart_count = 1, .lanes = 4, .stack_top = data_base + 128 + scratch_bytes, .scratch_bytes = scratch_bytes };
             _ = warp.run(words, &mem, &one, 100_000) catch |err| {
-                std.debug.print("pow fault code={d} pc={x} mode={any} prefix={any}\n", .{ one.fault_code, one.pc, mode, words[0..@min(16, words.len)] });
                 return err;
             };
             for (0..if (mode.uniform) @as(usize, 1) else 4) |lane| {
@@ -3841,8 +3839,7 @@ test "textured fused rasterisation keeps sampled colour with perspective" {
             one.launch_args[3] = 16;
             one.launch_args[4] = 16;
             one.launch_args[5] = 16 * 4;
-            const steps = try warp.run(code, &mem, &one, 3_000_000);
-            std.debug.print("textured fused perspective={} format={d} words={d} steps={d} model_cycles={d} pixel={x}\n", .{ perspective, format, code.len, steps, one.cycles, memory[frame_word + 4 * 16 + 3] });
+            _ = try warp.run(code, &mem, &one, 3_000_000);
             try std.testing.expectEqual(@as(u32, 0xff00ff00), memory[frame_word + 4 * 16 + 3]);
             try std.testing.expectEqual(@as(u32, 0), memory[frame_word]);
         }
@@ -3906,8 +3903,7 @@ test "actual cube shader lights a textured fused triangle" {
             one.launch_args[3] = 16;
             one.launch_args[4] = 16;
             one.launch_args[5] = 16 * 4;
-            const steps = try warp.run(code, &mem, &one, 3_000_000);
-            std.debug.print("actual cube perspective={} format={d} words={d} steps={d} model_cycles={d} pixel={x}\n", .{ perspective, format, code.len, steps, one.cycles, memory[frame_word + 4 * 16 + 3] });
+            _ = try warp.run(code, &mem, &one, 3_000_000);
             const pixel = memory[frame_word + 4 * 16 + 3];
             const green: i32 = @intCast((pixel >> 8) & 255);
             try std.testing.expect(@abs(green - 218) <= 3);
@@ -3970,12 +3966,9 @@ test "captured cube triangle lighting" {
             one.launch_args[3] = 16;
             one.launch_args[4] = 16;
             one.launch_args[5] = 16 * 4;
-            const steps = try warp.run(code, &mem, &one, 3_000_000);
-            std.debug.print("captured cube perspective={} format={d} words={d} steps={d} model_cycles={d} pixel={x}\n", .{ perspective, format, code.len, steps, one.cycles, memory[frame_word + 4 * 16 + 3] });
+            _ = try warp.run(code, &mem, &one, 3_000_000);
             var totals: [4]u64 = @splat(0);
             for (access_words, 0..) |count, j| totals[if (j >= 1024 and j < 1280) 0 else if (j >= scratch_word) 3 else if (j >= vertex_word) 2 else if (j >= frame_word) 1 else 0] += count;
-            std.debug.print("accesses descriptor_texture={d} frame={d} vertices={d} scratch={d}\n", .{ totals[0], totals[1], totals[2], totals[3] });
-            std.debug.print("scratch vector accesses={d} unaligned={d}\n", .{ one.scratch_vector_accesses, one.unaligned_scratch_vectors });
             try std.testing.expect(one.scratch_vector_accesses > 0);
             try std.testing.expectEqual(@as(usize, 0), one.unaligned_scratch_vectors);
             const pixel = memory[frame_word + 4 * 16 + 3];
@@ -4190,8 +4183,7 @@ test "textured fused rasterisation keeps sampled colour with perspective with ha
             }
             one.launch_args[6] = data_base + record_word * 4;
             one.launch_args[7] = 9;
-            const steps = try warp.run(code, &mem, &one, 3_000_000);
-            std.debug.print("textured fused perspective={} format={d} words={d} steps={d} model_cycles={d} pixel={x}\n", .{ perspective, format, code.len, steps, one.cycles, memory[frame_word + 4 * 16 + 3] });
+            _ = try warp.run(code, &mem, &one, 3_000_000);
             try std.testing.expectEqual(@as(u32, 0xff00ff00), memory[frame_word + 4 * 16 + 3]);
             try std.testing.expectEqual(@as(u32, 0), memory[frame_word]);
         }
@@ -4262,8 +4254,7 @@ test "actual cube shader lights a textured fused triangle with hardware coverage
             }
             one.launch_args[6] = data_base + record_word * 4;
             one.launch_args[7] = 9;
-            const steps = try warp.run(code, &mem, &one, 3_000_000);
-            std.debug.print("actual cube perspective={} format={d} words={d} steps={d} model_cycles={d} pixel={x}\n", .{ perspective, format, code.len, steps, one.cycles, memory[frame_word + 4 * 16 + 3] });
+            _ = try warp.run(code, &mem, &one, 3_000_000);
             const pixel = memory[frame_word + 4 * 16 + 3];
             const green: i32 = @intCast((pixel >> 8) & 255);
             try std.testing.expect(@abs(green - 218) <= 3);
@@ -4337,21 +4328,13 @@ test "actual cube equal coverage compares record shading against software raster
             const initial_memory = try allocator.dupe(u32, &memory);
             defer allocator.free(initial_memory);
             var baseline_warp = one;
-            const baseline_steps = try warp.run(baseline_code, &mem, &baseline_warp, 3_000_000);
+            _ = try warp.run(baseline_code, &mem, &baseline_warp, 3_000_000);
             const baseline_frame = memory[frame_word..][0..256].*;
             @memcpy(&memory, initial_memory);
             @memset(&accesses, 0);
             var reference_warp = one;
-            const reference_steps = try warp.run(reference_code, &mem, &reference_warp, 3_000_000);
+            _ = try warp.run(reference_code, &mem, &reference_warp, 3_000_000);
             try std.testing.expectEqualSlices(u32, &baseline_frame, memory[frame_word..][0..256]);
-            std.debug.print("empty-span-compare perspective={} format={d} baseline_steps={d} guarded_steps={d} baseline_cycles={d} guarded_cycles={d} exact=true\n", .{ perspective, format, baseline_steps, reference_steps, baseline_warp.cycles, reference_warp.cycles });
-            var reference_scratch: u64 = 0;
-            var reference_accesses: u64 = 0;
-            for (accesses, 0..) |count_access, i| {
-                reference_accesses += count_access;
-                if (i >= scratch_word) reference_scratch += count_access;
-            }
-            const reference_counts = accesses;
             @memset(&accesses, 0);
             const expected = memory[frame_word..][0..256].*;
             @memset(memory[frame_word..][0..256], 0);
@@ -4367,23 +4350,7 @@ test "actual cube equal coverage compares record shading against software raster
             try std.testing.expect(count > 9);
             one.launch_args[6] = data_base + record_word * 4;
             one.launch_args[7] = count;
-            const steps = try warp.run(code, &mem, &one, 3_000_000);
-            std.debug.print("equal-coverage cube perspective={} format={d} records={d} sw_steps={d} hw_steps={d} sw_model_cycles={d} hw_model_cycles={d}\n", .{ perspective, format, count, reference_steps, steps, reference_warp.cycles, one.cycles });
-            var record_scratch: u64 = 0;
-            var record_accesses: u64 = 0;
-            for (accesses, 0..) |count_access, i| {
-                record_accesses += count_access;
-                if (i >= scratch_word) record_scratch += count_access;
-            }
-            std.debug.print("equal-coverage memory perspective={} format={d} sw_words={d} hw_words={d} sw_scratch={d} hw_scratch={d}\n", .{ perspective, format, reference_accesses, record_accesses, reference_scratch, record_scratch });
-            for ([_][]const u64{ &reference_counts, &accesses }, 0..) |counts, path| {
-                var classified: [6]u64 = @splat(0);
-                for (counts, 0..) |n, at| {
-                    const category: usize = if (at >= scratch_word) 5 else if (at >= record_word) 4 else if (at >= vertex_word) 3 else if (at >= frame_word) 2 else if (at >= 64 and at < 68) 1 else 0;
-                    classified[category] += n;
-                }
-                std.debug.print("raster-memory-profile perspective={} format={d} path={d} descriptor_words={d} texture_words={d} framebuffer_words={d} vertex_words={d} coverage_words={d} scratch_words={d} scratch_vector_instructions={d}\n", .{ perspective, format, path, classified[0], classified[1], classified[2], classified[3], classified[4], classified[5], if (path == 0) reference_warp.scratch_vector_accesses else one.scratch_vector_accesses });
-            }
+            _ = try warp.run(code, &mem, &one, 3_000_000);
             for (expected, memory[frame_word..][0..256]) |want, got| {
                 for ([_]u5{ 0, 8, 16, 24 }) |shift| {
                     const want_channel: i32 = @intCast((want >> shift) & 255);
@@ -4461,8 +4428,7 @@ test "hardware coverage records honor a missing sampled image" {
             }
             one.launch_args[6] = data_base + record_word * 4;
             one.launch_args[7] = 9;
-            const steps = try warp.run(code, &mem, &one, 3_000_000);
-            std.debug.print("textured fused perspective={} format={d} words={d} steps={d} model_cycles={d} pixel={x}\n", .{ perspective, format, code.len, steps, one.cycles, memory[frame_word + 4 * 16 + 3] });
+            _ = try warp.run(code, &mem, &one, 3_000_000);
             try std.testing.expectEqual(@as(u32, 0xff00ff00), memory[frame_word + 4 * 16 + 3]);
             try std.testing.expectEqual(@as(u32, 0), memory[frame_word]);
         }
@@ -4564,7 +4530,6 @@ test "zero exponential warp guard matches unguarded lanes" {
                     } else {
                         try std.testing.expectEqualSlices(u32, &reference[case], data[0..32]);
                         if (case < 2) try std.testing.expect(steps < baseline_steps[case]);
-                        std.debug.print("zero-exp components={d} case={d} baseline={d} candidate={d} words={d} exact=true\n", .{ components, case, baseline_steps[case], steps, code.len });
                     }
                 }
             }
@@ -4771,7 +4736,6 @@ test "a lit texture samples the same colours as the reference sampler" {
             }
         }
     }
-    std.debug.print("lit texture reference={d} steps fresh={d} steps\n", .{ reference_steps, fresh_steps });
     try std.testing.expect(fresh_steps < reference_steps);
 }
 
@@ -4805,7 +4769,6 @@ test "linear repeat RGBA8 sampling takes the fast path" {
             steps[variant] = try runLitTexture(code, memory);
             if (variant == 0) @memcpy(&expected, memory[4096..][0..160]) else try std.testing.expectEqualSlices(u32, &expected, memory[4096..][0..160]);
         }
-        std.debug.print("linear repeat format={d} reference={d} fresh={d}\n", .{ format, steps[0], steps[1] });
         try std.testing.expect(steps[1] * 2 < steps[0]);
     }
 }
@@ -4895,7 +4858,6 @@ test "a keyed sample matches the general sampler and runs fewer instructions" {
         try std.testing.expectEqualSlices(u32, &expected, memory[4096..][0..160]);
         try std.testing.expect(keyed.len * 4 < general.len);
     }
-    std.debug.print("keyed sampler general={d} steps keyed={d} steps\n", .{ general_steps, keyed_steps });
     try std.testing.expect(keyed_steps * 10 < general_steps * 9);
 }
 
@@ -4974,7 +4936,6 @@ test "a keyed sample behind a uniform branch stays behind it" {
             if (variant == 0) @memcpy(&expected, memory[4096..][0..32]) else try std.testing.expectEqualSlices(u32, &expected, memory[4096..][0..32]);
         }
     }
-    std.debug.print("keyed branch flags=0 general={d} keyed={d}, flags=1 general={d} keyed={d}\n", .{ steps[0][0], steps[0][1], steps[1][0], steps[1][1] });
     try std.testing.expect(steps[0][1] < steps[0][0]);
     try std.testing.expect(steps[1][1] < steps[1][0]);
     // A flattened arm would cost the same with the bit clear as with it set.
@@ -5067,8 +5028,7 @@ test "NMin, NMax and NClamp give the other operand for a NaN" {
     }
     var mem: warp.Memory = .{ .base = data_base, .words = &data };
     var one: warp.Warp = .{ .hart_id = 0, .hart_count = 1, .lanes = 8 };
-    const steps = try warp.run(code, &mem, &one, 10_000);
-    std.debug.print("nan min max words={d} steps={d}\n", .{ code.len, steps });
+    _ = try warp.run(code, &mem, &one, 10_000);
     for (0..8) |i| {
         const expected = [4]f32{
             referenceNanMinMax(a[i], lo[i], false),

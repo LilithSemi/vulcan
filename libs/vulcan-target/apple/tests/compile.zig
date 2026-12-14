@@ -102,7 +102,6 @@ fn recreatedLoads(program: *const apple.Program) usize {
 
 test "recorded shaders keep their interface and stay within their size bounds" {
     inline for (jobs) |job| {
-        errdefer std.debug.print("shader {s}\n", .{job.name});
         const program = try compileJob(job);
         try std.testing.expect(program.len > 0);
         try std.testing.expect(program.len <= job.max_len);
@@ -138,7 +137,6 @@ test "recorded shaders keep their interface and stay within their size bounds" {
 
 test "compiling a recorded shader twice gives the same program" {
     inline for (jobs) |job| {
-        errdefer std.debug.print("shader {s}\n", .{job.name});
         const first = try compileJob(job);
         const second = try compileJob(job);
         try expectSameProgram(&first, &second);
@@ -153,7 +151,6 @@ test "every fragment input of a recorded pair has a vertex output" {
         .{ "vkcube_vs", "vkcube_fs" },
         .{ "vkgears_vs", "vkgears_fs" },
     }) |pair| {
-        errdefer std.debug.print("pair {s} and {s}\n", .{ pair[0], pair[1] });
         var vertex: ?apple.Program = null;
         var fragment: ?apple.Program = null;
         inline for (jobs) |job| {
@@ -171,7 +168,6 @@ test "a blend state or write mask makes the fragment program longer" {
     inline for (jobs) |job| {
         const blended = comptime job.blend.enable or !std.mem.allEqual(bool, &job.blend.write_mask, true);
         if (blended) {
-            errdefer std.debug.print("shader {s}\n", .{job.name});
             const program = try compileJob(job);
             const plain_job = comptime blk: {
                 var copy = job;

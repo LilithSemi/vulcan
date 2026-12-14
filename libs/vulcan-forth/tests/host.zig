@@ -12,7 +12,6 @@ const true_flag: u16 = 0xFFFF;
 fn load(source: []const u8) !forth.Machine {
     var diag: forth.Diagnostic = .{};
     var program = forth.compile(t.allocator, source, &diag) catch |err| {
-        std.debug.print("compile error: {s}\n", .{diag.message()});
         return err;
     };
     errdefer program.deinit();
@@ -50,7 +49,6 @@ fn expectError(source: []const u8, needle: []const u8) !void {
         try t.expectEqual(error.Compile, err);
     }
     if (std.mem.indexOf(u8, diag.message(), needle) == null) {
-        std.debug.print("message was: {s}\n", .{diag.message()});
         return error.WrongMessage;
     }
 }
@@ -307,7 +305,6 @@ fn expectGeyserCompileError(source: []const u8, err: anyerror, needle: []const u
     var geyser_diag: forth.geyser.Diagnostic = .{};
     try t.expectError(err, forth.compileGeyser(t.allocator, &program, .{ .diag = &geyser_diag }));
     if (std.mem.indexOf(u8, geyser_diag.message(), needle) == null) {
-        std.debug.print("message was: {s}\n", .{geyser_diag.message()});
         return error.WrongMessage;
     }
 }
@@ -366,7 +363,6 @@ test "a word that never returns compiles" {
     const source = ": main 1 drop begin 5 drop again ;";
     var diag: forth.Diagnostic = .{};
     var program = forth.compile(t.allocator, source, &diag) catch |err| {
-        std.debug.print("compile error: {s}\n", .{diag.message()});
         return err;
     };
     try t.expectEqual(@as(u8, 0), program.words[0].effect.in);

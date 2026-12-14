@@ -48,7 +48,6 @@ fn buildModule(
     defer allocator.free(built.stderr);
     if (built.term != .exited or built.term.exited != 0) {
         // The toolchain is present but rejected our own source, which is a real failure.
-        std.debug.print("zig cc failed:\n{s}\n--- source ---\n{s}\n", .{ built.stderr, source });
         return error.CompileFailed;
     }
 

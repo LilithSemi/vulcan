@@ -522,7 +522,6 @@ fn runElf(allocator: std.mem.Allocator, io: std.Io, elf: []const u8, argv: []con
     return switch (proc.term) {
         .exited => |code| code,
         else => {
-            std.debug.print("cross_target run term: {any}\nstderr: {s}\n", .{ proc.term, proc.stderr });
             return error.BackendFailed;
         },
     };

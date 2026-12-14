@@ -316,7 +316,6 @@ test "every two operand word, over values that tell signed from unsigned and big
                 const got = try binary(@field(encode, name), n, t);
                 const want = expected(name, n, t);
                 if (got != want) {
-                    std.debug.print("{s} {x} {x}: got {x}, want {x}\n", .{ name, n, t, got, want });
                     return error.TestExpectedEqual;
                 }
             }

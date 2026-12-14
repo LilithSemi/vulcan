@@ -107,7 +107,6 @@ fn runSelectedFloat(io: std.Io, allocator: std.mem.Allocator, func: *Function) !
     defer allocator.free(result.stderr);
 
     if (result.stdout.len < 8) {
-        std.debug.print("qemu-riscv64: stdout too short ({d} bytes):\nstdout: {s}\nstderr: {s}\n", .{ result.stdout.len, result.stdout, result.stderr });
         return error.BackendFailed;
     }
     const tail = result.stdout[result.stdout.len - 8 ..];

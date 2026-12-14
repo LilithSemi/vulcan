@@ -284,9 +284,6 @@ fn expectMapMatches(build: Builder, mode: Mode, model: *const opt.microarch.Mode
         }
         f_o(&x, &y_o, 2.5, n);
         f_t(&x, &y_t, 2.5, n);
-        if (!std.mem.eql(f32, &y_o, &y_t)) {
-            std.debug.print("\nn={d}: y_o[0..8]={any}\n       y_t[0..8]={any}\n", .{ n, y_o[0..8], y_t[0..8] });
-        }
         try std.testing.expectEqualSlices(f32, &y_o, &y_t); // whole buffer: no over/under-run either
     }
 }

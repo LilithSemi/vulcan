@@ -78,7 +78,6 @@ test "dwarf object: a compiled GLSL module ships inline DWARF (functions + lines
     defer a.free(res.stdout);
     defer a.free(res.stderr);
     if (res.term != .exited or res.term.exited != 0) {
-        std.debug.print("readelf failed:\n{s}\n", .{res.stderr});
         return error.ReadelfFailed;
     }
     // The DWARF has the CU + two subprogram DIEs, and the line table names the source file.
@@ -1981,7 +1980,6 @@ fn diffDirectVsSpirvI32(allocator: std.mem.Allocator, src: []const u8, x: i32) !
     const via_spirv = buf2.entry(*const fn (i32) callconv(.c) i32, 0)(x);
 
     std.testing.expectEqual(direct, via_spirv) catch |e| {
-        std.debug.print("\ndiff-spirv f({d}): direct={d} spirv={d}\nsrc: {s}\n", .{ x, direct, via_spirv, src });
         return e;
     };
 }
@@ -2023,7 +2021,6 @@ fn diffDirectVsSpirvF32(allocator: std.mem.Allocator, src: []const u8, x: f32) !
     const via_spirv = buf2.entry(*const fn (f32) callconv(.c) f32, 0)(x);
 
     std.testing.expectEqual(direct, via_spirv) catch |e| {
-        std.debug.print("\ndiff-spirv f({d}): direct={d} spirv={d}\nsrc: {s}\n", .{ x, direct, via_spirv, src });
         return e;
     };
 }

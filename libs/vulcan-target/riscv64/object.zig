@@ -801,7 +801,6 @@ fn lldLink(allocator: std.mem.Allocator, io: std.Io, objs: []const []const u8, e
     defer allocator.free(result.stdout);
     defer allocator.free(result.stderr);
     if (result.term != .exited or result.term.exited != 0) {
-        std.debug.print("ld.lld failed:\n{s}\n", .{result.stderr});
         return error.LinkFailed;
     }
 

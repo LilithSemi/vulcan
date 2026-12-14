@@ -674,7 +674,6 @@ test "readelf parses the emitted DWARF (compile unit + subprograms)" {
     defer a.free(res.stdout);
     defer a.free(res.stderr);
     if (res.term != .exited or res.term.exited != 0) {
-        std.debug.print("readelf failed:\n{s}\n", .{res.stderr});
         return error.ReadelfFailed;
     }
     // Binutils' DWARF reader must recognize the CU, both subprograms, and their names.
@@ -723,7 +722,6 @@ test "readelf decodes the emitted .debug_line (address -> line table)" {
     defer a.free(res.stdout);
     defer a.free(res.stderr);
     if (res.term != .exited or res.term.exited != 0) {
-        std.debug.print("readelf failed:\n{s}\n", .{res.stderr});
         return error.ReadelfFailed;
     }
     // The decoded table names the file and shows the line numbers at their addresses.
@@ -874,7 +872,6 @@ test "readelf links the compile unit to its line program via DW_AT_stmt_list" {
     defer a.free(info.stdout);
     defer a.free(info.stderr);
     if (info.term != .exited or info.term.exited != 0) {
-        std.debug.print("readelf info failed:\n{s}\n", .{info.stderr});
         return error.ReadelfFailed;
     }
     // The CU carries a DW_AT_stmt_list attribute pointing at the line program.
@@ -888,7 +885,6 @@ test "readelf links the compile unit to its line program via DW_AT_stmt_list" {
     defer a.free(dl.stdout);
     defer a.free(dl.stderr);
     if (dl.term != .exited or dl.term.exited != 0) {
-        std.debug.print("readelf decodedline failed:\n{s}\n", .{dl.stderr});
         return error.ReadelfFailed;
     }
     try std.testing.expect(std.mem.indexOf(u8, dl.stdout, "shader.glsl") != null);
@@ -928,7 +924,6 @@ test "readelf shows base types and typed subprogram return types" {
     defer a.free(res.stdout);
     defer a.free(res.stderr);
     if (res.term != .exited or res.term.exited != 0) {
-        std.debug.print("readelf failed:\n{s}\n", .{res.stderr});
         return error.ReadelfFailed;
     }
     // Base type DIEs are present with their names, and the CU declares its language.

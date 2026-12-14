@@ -53,7 +53,6 @@ fn runJs(io: std.Io, allocator: std.mem.Allocator, program: []const u8) ![]u8 {
     defer allocator.free(ran.stdout);
     defer allocator.free(ran.stderr);
     if (ran.term != .exited or ran.term.exited != 0) {
-        std.debug.print("node failed:\n{s}\n--- source ---\n{s}\n", .{ ran.stderr, program });
         return error.RunFailed;
     }
     return allocator.dupe(u8, std.mem.trim(u8, ran.stdout, " \n\r\t"));

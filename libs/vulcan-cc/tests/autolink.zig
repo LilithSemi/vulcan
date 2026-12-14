@@ -85,7 +85,6 @@ test "vcc hello.c -o hello autolinks the host crt + libc + loader, and ./hello p
     defer allocator.free(compile.stderr);
     switch (compile.term) {
         .exited => |code| if (code != 0) {
-            std.debug.print("vcc autolink failed (exit {d}):\n{s}\n", .{ code, compile.stderr });
             return error.TestUnexpectedResult;
         },
         else => return error.TestUnexpectedResult,

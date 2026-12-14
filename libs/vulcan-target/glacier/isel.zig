@@ -462,7 +462,6 @@ fn compileKernelInternal(
     why: ?*Refusal,
 ) Error![]u32 {
     var phase: []const u8 = "admission";
-    errdefer std.debug.print("Glacier kernel compile failed during {s}\n", .{phase});
     if (func.blockCount() == 0) return Refusal.whole(why, "a kernel with no blocks");
     if (func.is_variadic) return Refusal.whole(why, "a variadic kernel");
     if (func.sret) return Refusal.whole(why, "a kernel that returns a value through a pointer");
@@ -8521,7 +8520,6 @@ const Emitter = struct {
                 continue;
             }
             if (bi == 0) self.prologue(block) catch |err| {
-                std.debug.print("Glacier builtin prologue failed: {s}\n", .{@errorName(err)});
                 return err;
             } else try self.edgeMovesInto(block);
 
@@ -8581,7 +8579,6 @@ const Emitter = struct {
             if (self.isDivergent(p)) {
                 const builtin = b orelse return error.Unsupported;
                 self.lanewiseBuiltin(builtin, try self.vreg(p, 0)) catch |err| {
-                    std.debug.print("Glacier lane builtin {t} failed for shape {any}: {s}\n", .{ builtin, self.localSize(), @errorName(err) });
                     return err;
                 };
                 continue;

@@ -50,7 +50,6 @@ fn compileAndRunMulti(io: std.Io, allocator: std.mem.Allocator, sources: []const
     }
     try argv.append(allocator, try allocator.dupe(u8, "-lm"));
 
-    const source = sources[0];
     const compiled = std.process.run(allocator, io, .{
         .argv = argv.items,
         .cwd = .{ .dir = tmp.dir },
@@ -61,7 +60,6 @@ fn compileAndRunMulti(io: std.Io, allocator: std.mem.Allocator, sources: []const
     defer allocator.free(compiled.stdout);
     defer allocator.free(compiled.stderr);
     if (compiled.term != .exited or compiled.term.exited != 0) {
-        std.debug.print("cc failed:\n{s}\n--- source ---\n{s}\n", .{ compiled.stderr, source });
         return error.CompileFailed;
     }
 

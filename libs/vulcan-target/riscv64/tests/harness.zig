@@ -327,7 +327,6 @@ pub fn runCompiledFloat(io: std.Io, allocator: std.mem.Allocator, code: []const 
     defer allocator.free(result.stderr);
 
     if (result.stdout.len < 8) {
-        std.debug.print("{s}: stdout too short ({d} bytes):\nstdout: {s}\nstderr: {s}\n", .{ backend.name, result.stdout.len, result.stdout, result.stderr });
         return error.BackendFailed;
     }
     const tail = result.stdout[result.stdout.len - 8 ..];
@@ -428,7 +427,6 @@ pub fn runFuncQuad(io: std.Io, allocator: std.mem.Allocator, func: *Function, ar
     defer allocator.free(result.stdout);
     defer allocator.free(result.stderr);
     if (result.stdout.len < 16) {
-        std.debug.print("{s}: stdout too short ({d} bytes):\nstdout: {s}\nstderr: {s}\n", .{ backend.name, result.stdout.len, result.stdout, result.stderr });
         return error.BackendFailed;
     }
     const tail = result.stdout[result.stdout.len - 16 ..];
@@ -492,7 +490,6 @@ fn runProgram(io: std.Io, allocator: std.mem.Allocator, code: []const u32, args:
     defer allocator.free(result.stderr);
 
     if (result.stdout.len < 8) {
-        std.debug.print("{s}: stdout too short ({d} bytes):\nstdout: {s}\nstderr: {s}\n", .{ backend.name, result.stdout.len, result.stdout, result.stderr });
         return error.BackendFailed;
     }
     const tail = result.stdout[result.stdout.len - 8 ..];
