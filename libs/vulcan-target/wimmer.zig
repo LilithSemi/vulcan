@@ -2154,11 +2154,15 @@ pub fn allocate(allocator: std.mem.Allocator, func: *const Function, desc: *cons
     const max_pos = maxEndPosition(intervals);
     const iter_bound: usize = 2 * (intervals.len + intervals.len * (@as(usize, max_pos) + 1));
     var iters: usize = 0;
+    var scanned: u32 = 0;
     while (unhandled.items.len > 0) {
         iters += 1;
         std.debug.assert(iters <= iter_bound);
         const current = unhandled.pop().?;
         const position = current.start();
+        // A split queues its tail at or after the scan, so starts never go backwards.
+        std.debug.assert(position >= scanned);
+        scanned = position;
 
         // Expire or deactivate active intervals. Ranges are half-open, so `end() <= position` means
         // the interval's last live position is behind us, and it is handled. A live interval that
@@ -2510,11 +2514,12 @@ fn loopAwareNextUse(it: *const Interval, p: u32, loop_spans: []const Range) u32 
 }
 
 /// For a spilled part that reloads at `use`, the entry of the outermost loop that contains the
-/// use and starts after the spilled part does. Null when no loop qualifies.
-fn loopEntrySplit(current: *const Interval, use: u32, loop_spans: []const Range) ?u32 {
+/// use and starts after both the spilled part and `floor` do. Null when no loop qualifies. The
+/// scan has handled every position up to `floor`, so a split there would queue the tail late.
+fn loopEntrySplit(current: *const Interval, use: u32, loop_spans: []const Range, floor: u32) ?u32 {
     var best: ?u32 = null;
     for (loop_spans) |span| {
-        if (span.from <= current.start() or span.from > use or use >= span.to) continue;
+        if (span.from <= @max(current.start(), floor) or span.from > use or use >= span.to) continue;
         if (!current.covers(span.from)) continue;
         if (best == null or span.from < best.?) best = span.from;
     }
@@ -2544,6 +2549,8 @@ fn canReloadAtUse(current: *const Interval, u: u32, block_from: []const u32) boo
 /// the register pool, the unsatisfiable case the old allocator also rejects as "too many live
 /// params".
 ///
+/// The scan has handled every position up to `floor`, so the re-queued tail must start after it.
+///
 /// A MULTI-REGISTER value spills the same way a one-register value does, into ONE slot. The slot is
 /// `RegClass.slot_bytes` wide and the backend must size that for the class's widest value, so the
 /// store and the reload the resolver emits carry the whole span. `Move.value` names the IR value, so
@@ -2558,6 +2565,7 @@ fn spillCurrent(
     class_idx: u16,
     block_from: []const u32,
     loop_spans: []const Range,
+    floor: u32,
 ) AllocateError!void {
     if (firstMustHaveUse(current)) |u| {
         // A must_have use AT `current.start()` means `current` needs a register the instant it
@@ -2599,7 +2607,7 @@ fn spillCurrent(
             // a use at a block-entry row, the hole shape stops holding and this fires here, instead
             // of recursing without a bound.
             std.debug.assert(rest.uses.len == 0 or rest.uses[0].pos > rest.start() or rest.uses[0].kind != .must_have_register);
-            try spillCurrent(allocator, rest, unhandled, children, slots, class_idx, block_from, loop_spans);
+            try spillCurrent(allocator, rest, unhandled, children, slots, class_idx, block_from, loop_spans, floor);
             // Re-queue `current`. It no longer covers `u + 1`, so `fixedClobberConflict` reports no
             // conflict with the call clobber and `tryAllocateFreeReg` serves it from a caller-saved
             // register on the next pop. Clearing the location drops any register the caller handed
@@ -2608,7 +2616,7 @@ fn spillCurrent(
             try insertSorted(allocator, unhandled, current);
             return;
         }
-        const tail = try splitInterval(allocator, current, loopEntrySplit(current, u, loop_spans) orelse u, children);
+        const tail = try splitInterval(allocator, current, loopEntrySplit(current, u, loop_spans, floor) orelse u, children);
         current.location = .{ .slot = slots[class_idx] };
         slots[class_idx] += 1;
         try insertSorted(allocator, unhandled, tail);
@@ -2872,7 +2880,7 @@ fn allocateBlockedReg(
         // argument also live across it builds. The one-position gate above declines it and
         // `spillCurrent` bails, because demoting for it would need `current` split before its next
         // clobber, the split the gate deliberately avoids. Left for a real case to justify the cost.
-        try spillCurrent(allocator, current, unhandled, children, slots, class_idx, block_from, loop_spans);
+        try spillCurrent(allocator, current, unhandled, children, slots, class_idx, block_from, loop_spans, current.start());
         return;
     };
 
@@ -2882,7 +2890,7 @@ fn allocateBlockedReg(
     // existed.
     const current_first_use = current.firstUseAfter(p);
     if (current_first_use == null or current_first_use.? > best) {
-        try spillCurrent(allocator, current, unhandled, children, slots, class_idx, block_from, loop_spans);
+        try spillCurrent(allocator, current, unhandled, children, slots, class_idx, block_from, loop_spans, current.start());
         return;
     }
 
@@ -2904,7 +2912,7 @@ fn allocateBlockedReg(
         // the store sits on the entry edge instead of inside every iteration.
         if (loopThroughSpill(it, p, loop_spans)) |entry| {
             const tail = try splitInterval(allocator, it, entry, children);
-            try spillCurrent(allocator, tail, unhandled, children, slots, class_idx, block_from, loop_spans);
+            try spillCurrent(allocator, tail, unhandled, children, slots, class_idx, block_from, loop_spans, p);
             continue;
         }
         const tail = try splitInterval(allocator, it, p, children);
@@ -2937,7 +2945,7 @@ fn allocateBlockedReg(
         // at its start, a demand no slot can satisfy. A target whose uses may read from a slot
         // (`should_have_register`) spills cleanly.
         if (bp <= p) {
-            try spillCurrent(allocator, current, unhandled, children, slots, class_idx, block_from, loop_spans);
+            try spillCurrent(allocator, current, unhandled, children, slots, class_idx, block_from, loop_spans, current.start());
             return;
         }
         const tail = try splitInterval(allocator, current, bp, children);
