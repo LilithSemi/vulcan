@@ -1175,35 +1175,47 @@ fn accessBytes(func: *const Function, ty: ir.types.Type) u32 {
     };
 }
 
-/// The effective address pointer for a memory access: `mem_base + (addr + offset)`, after a check
-/// that the `size` bytes it names are inside the declared memory.
-///
-/// Wasm computes the effective address without wrapping, so the address widens to 64 bits before
-/// the offset and the width are added. A 32-bit sum could wrap back into range and let the access
-/// through.
-fn memPtr(l: *L, addr: Value, offset: u32, size: u32) Error!Value {
-    const base = l.mem_base orelse return error.InvalidWasm;
-    if (l.mem_size != null) {
-        const limit = try memSize(l);
-        const u32_t = try l.func.types.intern(.{ .int = .{ .signedness = .unsigned, .bits = 32 } });
-        const u64_t = try l.func.types.intern(.{ .int = .{ .signedness = .unsigned, .bits = 64 } });
-        const wide = try l.func.appendInst(l.block, u64_t, .{ .convert = .{ .value = try l.coerce(addr, u32_t) } });
-        const last = try l.func.appendArithImm(l.block, u64_t, .add, wide, @as(i64, offset) + @as(i64, size));
-        const over = try l.func.appendInst(l.block, l.bool_as, .{ .icmp = .{ .op = .gt, .lhs = last, .rhs = limit } });
-        const code = try l.func.appendInst(l.block, l.i32_t, .{ .iconst = trap_memory_out_of_bounds });
-        const trap = try trapTarget(l);
-        const ok = try l.func.appendBlock();
-        try l.func.appendIf(l.block, over, .{ .target = trap, .args = &.{code} }, .{ .target = ok, .args = &.{} });
-        l.block = ok;
+fn requireI32(l: *L, value: Value) Error!void {
+    switch (l.func.types.type_kind(l.func.valueType(value))) {
+        .int => |int| if (int.bits != 32) return error.InvalidWasm,
+        else => return error.InvalidWasm,
     }
-    const a = if (offset == 0) addr else try l.func.appendArithImm(l.block, l.i32_t, .add, addr, @intCast(offset));
-    return l.func.appendInst(l.block, l.ptr_t, .{ .arith = .{ .op = .add, .lhs = base, .rhs = a } });
 }
 
-/// `mem_base + base + index` as a byte pointer (for the bulk-memory loops).
-fn byteAddr(l: *L, blk: Block, mem: Value, base: Value, index: Value) Error!Value {
-    const off = try l.func.appendInst(blk, l.i32_t, .{ .arith = .{ .op = .add, .lhs = base, .rhs = index } });
-    return l.func.appendInst(blk, l.ptr_t, .{ .arith = .{ .op = .add, .lhs = mem, .rhs = off } });
+fn widenAddress(l: *L, addr: Value) Error!Value {
+    try requireI32(l, addr);
+    const u32_t = try l.func.types.intern(.{ .int = .{ .signedness = .unsigned, .bits = 32 } });
+    const u64_t = try l.func.types.intern(.{ .int = .{ .signedness = .unsigned, .bits = 64 } });
+    return l.func.appendInst(l.block, u64_t, .{ .convert = .{ .value = try l.coerce(addr, u32_t) } });
+}
+
+/// Validate a complete range before generating any native access to it.
+fn rangePtr(l: *L, start: Value, size: Value) Error!Value {
+    const base = l.mem_base orelse return error.InvalidWasm;
+    const limit = try memSize(l);
+    const end = try l.func.appendInst(l.block, l.func.valueType(start), .{
+        .arith = .{ .op = .add, .lhs = start, .rhs = size },
+    });
+    const over = try l.func.appendInst(l.block, l.bool_as, .{ .icmp = .{ .op = .gt, .lhs = end, .rhs = limit } });
+    const code = try l.func.appendInst(l.block, l.i32_t, .{ .iconst = trap_memory_out_of_bounds });
+    const trap = try trapTarget(l);
+    const ok = try l.func.appendBlock();
+    try l.func.appendIf(l.block, over, .{ .target = trap, .args = &.{code} }, .{ .target = ok, .args = &.{} });
+    l.block = ok;
+    return l.func.appendInst(ok, l.ptr_t, .{ .arith = .{ .op = .add, .lhs = base, .rhs = start } });
+}
+
+fn memPtr(l: *L, addr: Value, offset: u32, size: u32) Error!Value {
+    const wide = try widenAddress(l, addr);
+    const ty = l.func.valueType(wide);
+    const start = if (offset == 0) wide else try l.func.appendArithImm(l.block, ty, .add, wide, @as(i64, offset));
+    const width = try l.func.appendInst(l.block, ty, .{ .iconst = @intCast(size) });
+    return rangePtr(l, start, width);
+}
+
+fn byteAddr(l: *L, checked_base: Value, index: Value) Error!Value {
+    const wide = try widenAddress(l, index);
+    return l.func.appendInst(l.block, l.ptr_t, .{ .arith = .{ .op = .add, .lhs = checked_base, .rhs = wide } });
 }
 
 /// memory.fill: a forward byte loop storing `val`'s low byte into `size` bytes at `dest`.
@@ -1214,7 +1226,10 @@ fn memFill(l: *L) Error!void {
     const size = try l.pop();
     const val = try l.pop();
     const dest = try l.pop();
-    const mem = l.mem_base orelse return error.InvalidWasm;
+    try requireI32(l, val);
+    const width = try widenAddress(l, size);
+    const start = try widenAddress(l, dest);
+    const target = try rangePtr(l, start, width);
 
     const header = try l.func.appendBlock();
     const iv = try l.func.appendBlockParam(header, i32t);
@@ -1230,7 +1245,7 @@ fn memFill(l: *L) Error!void {
     try l.func.appendIf(header, cond, .{ .target = body, .args = &.{iv} }, .{ .target = cont, .args = &.{} });
 
     l.block = body;
-    const addr = try byteAddr(l, body, mem, dest, jv);
+    const addr = try byteAddr(l, target, jv);
     try l.func.appendStore(body, try l.coerce(val, i8t), addr);
     const next = try l.func.appendArithImm(body, i32t, .add, jv, 1);
     try l.func.setJump(body, header, &.{next});
@@ -1250,7 +1265,11 @@ fn memCopy(l: *L) Error!void {
     const size = try l.pop();
     const src = try l.pop();
     const dest = try l.pop();
-    const mem = l.mem_base orelse return error.InvalidWasm;
+    const width = try widenAddress(l, size);
+    const source_start = try widenAddress(l, src);
+    const source = try rangePtr(l, source_start, width);
+    const target_start = try widenAddress(l, dest);
+    const target = try rangePtr(l, target_start, width);
 
     // Every block is made before the one they all leave through, because the backend's allocator
     // wants the blocks in dominance order.
@@ -1271,8 +1290,8 @@ fn memCopy(l: *L) Error!void {
         .{ .target = up_head, .args = &.{zero} },
     );
 
-    try memCopyLoop(l, mem, dest, src, size, down_head, down_body, cont, true);
-    try memCopyLoop(l, mem, dest, src, size, up_head, up_body, cont, false);
+    try memCopyLoop(l, target, source, size, down_head, down_body, cont, true);
+    try memCopyLoop(l, target, source, size, up_head, up_body, cont, false);
 
     l.block = cont;
 }
@@ -1281,9 +1300,8 @@ fn memCopy(l: *L) Error!void {
 /// counts up either way and `down` only changes which byte it names.
 fn memCopyLoop(
     l: *L,
-    mem: Value,
-    dest: Value,
-    src: Value,
+    target: Value,
+    source: Value,
     size: Value,
     head: Block,
     body: Block,
@@ -1307,9 +1325,9 @@ fn memCopyLoop(
         const last = try l.func.appendArithImm(body, i32t, .sub, size, 1);
         break :blk try l.func.appendInst(body, i32t, .{ .arith = .{ .op = .sub, .lhs = last, .rhs = jv } });
     } else jv;
-    const saddr = try byteAddr(l, body, mem, src, at);
+    const saddr = try byteAddr(l, source, at);
     const byte = try l.func.appendInst(body, i8u, .{ .load = .{ .ptr = saddr } });
-    const daddr = try byteAddr(l, body, mem, dest, at);
+    const daddr = try byteAddr(l, target, at);
     try l.func.appendStore(body, byte, daddr);
     const next = try l.func.appendArithImm(body, i32t, .add, jv, 1);
     try l.func.setJump(body, head, &.{next});

@@ -1101,6 +1101,37 @@ test "wasm: bulk memory (memory.fill + memory.copy) under the engine" {
     try std.testing.expectEqual(@as(i32, 0x41414141), try inst.call0(i32, "test"));
 }
 
+test "wasm: bulk memory honors the declared page boundary, including empty ranges" {
+    const allocator = std.testing.allocator;
+    const last_byte = [_]u8{ 0x41, 0xff, 0xff, 0x03 };
+    const one_past = [_]u8{ 0x41, 0x80, 0x80, 0x04 };
+    const zero = [_]u8{ 0x41, 0 };
+    const one = [_]u8{ 0x41, 1 };
+    const fill = [_]u8{ 0xfc, 11, 0 };
+    const copy = [_]u8{ 0xfc, 10, 0, 0 };
+    const blocked = @backingInt(wasm.Instance.TrapCode.memory_out_of_bounds);
+
+    const cases = .{
+        .{ last_byte ++ one ++ one ++ fill, @as(?u32, null) },
+        .{ one_past ++ one ++ zero ++ fill, @as(?u32, null) },
+        .{ one_past ++ one ++ one ++ fill, @as(?u32, blocked) },
+        .{ last_byte ++ one_past ++ one ++ copy, @as(?u32, blocked) },
+        .{ one_past ++ last_byte ++ one ++ copy, @as(?u32, blocked) },
+    };
+    inline for (cases) |case| {
+        const outcome = try growModule(allocator, &(case[0] ++ [_]u8{ 0x41, 7 }), 1, 2);
+        try std.testing.expectEqual(case[1], outcome.trap);
+    }
+}
+
+test "wasm: memory lowering rejects non-i32 address operands" {
+    const allocator = std.testing.allocator;
+    const body = [_]u8{ 0x42, 0, 0x28, 2, 0 };
+    const bytes = try oneFunctionMemoryModule(allocator, &.{}, &.{valtype_i32}, &body, "read", 1, null);
+    defer allocator.free(bytes);
+    try std.testing.expectError(error.InvalidWasm, wasm.load(allocator, bytes));
+}
+
 test "wasm: unreachable code after return is skipped" {
     const allocator = std.testing.allocator;
     // (func (result i32) (i32.const 42) (return) (i32.const 99))  -- the 99 is dead code

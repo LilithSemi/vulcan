@@ -466,7 +466,9 @@ pub fn build(b: *std.Build) void {
             .{ .name = "vulcan-glsl", .module = vulcan_glsl },
         },
     }) });
-    test_step.dependOn(&b.addRunArtifact(wasm_exec).step);
+    const run_wasm_exec = b.addRunArtifact(wasm_exec);
+    test_step.dependOn(&run_wasm_exec.step);
+    b.step("test-wasm-native", "Run WebAssembly native execution tests").dependOn(&run_wasm_exec.step);
 
     // The Forth frontend: unit tests in the library, then programs run on the host JIT.
     const forth_tests = b.addTest(.{ .root_module = vulcan_forth });
