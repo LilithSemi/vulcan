@@ -231,7 +231,7 @@ fn loadImm32Into(allocator: std.mem.Allocator, words: *std.ArrayList(u32), reg: 
 /// standard `lui`+`addi` sequence: the high half is shifted into place (its sign-extension
 /// artifacts land above bit 63 and are discarded by the shift), and the low half is masked back
 /// down to exactly 32 bits (clearing its own sign-extension artifacts) before the two are ORed.
-fn loadImm64Into(allocator: std.mem.Allocator, words: *std.ArrayList(u32), reg: encode.Reg, scratch: encode.Reg, bits: u64) std.mem.Allocator.Error!void {
+pub fn loadImm64Into(allocator: std.mem.Allocator, words: *std.ArrayList(u32), reg: encode.Reg, scratch: encode.Reg, bits: u64) std.mem.Allocator.Error!void {
     try loadImm32Into(allocator, words, reg, @truncate(bits >> 32));
     try words.append(allocator, encode.slli(reg, reg, 32));
     try loadImm32Into(allocator, words, scratch, @truncate(bits));

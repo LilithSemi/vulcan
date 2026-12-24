@@ -88,6 +88,7 @@ const tests = struct {
     pub const fma_vector = @import("riscv64/tests/fma_vector.zig");
     pub const etsoc_sysemu = @import("riscv64/tests/etsoc_sysemu.zig");
     pub const float_spill = @import("riscv64/tests/float_spill.zig");
+    pub const float_stack_args = @import("riscv64/tests/float_stack_args.zig");
     pub const int_spill = @import("riscv64/tests/int_spill.zig");
     pub const addrfold = @import("riscv64/tests/addrfold.zig");
     pub const wimmer_diff = @import("riscv64/tests/wimmer_diff.zig");

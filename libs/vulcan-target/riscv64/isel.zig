@@ -360,6 +360,16 @@ fn fargReg(i: usize) FReg {
     return @fromBackingInt(@intCast(@as(u5, @intCast(10 + i))));
 }
 
+/// The sp offset at entry of stack argument `index`, in a frame of `frame_size` bytes. lp64d gives
+/// a float argument with no free fa register to the integer convention: the next free a-register,
+/// else the next 8-byte stack slot. An f32 there has undefined upper bits, so it moves with
+/// `fmv.w.x`/`fmv.x.w` or a 4-byte `flw`/`fsw` at the slot base.
+fn incomingStackOffset(frame_size: i12, index: u32) Error!i12 {
+    const off = @as(i32, frame_size) + @as(i32, @intCast(index)) * 8;
+    if (off > std.math.maxInt(i12)) return error.Unsupported;
+    return @intCast(off);
+}
+
 fn isFloat(func: *const Function, ty: ir.types.Type) bool {
     return func.types.type_kind(ty) == .float;
 }
@@ -1525,6 +1535,92 @@ fn emitVectorMove(allocator: std.mem.Allocator, code: *std.ArrayList(u32), dst: 
     try code.append(allocator, encode.vmv_v_v(dst, src));
 }
 
+/// One outgoing stack argument: an integer register source, or a float value in the integer
+/// convention.
+const StackArg = union(enum) {
+    int: Reg,
+    float: struct { value: Value, d64: bool },
+};
+
+/// A float argument move into its fa register.
+const FloatArgMove = struct { value: Value, dst: FReg, d64: bool };
+
+/// Move the float arguments into their fa registers. When no move overwrites a register that a
+/// later move reads, the moves go in order. Otherwise the register moves go through a parallel
+/// move, and each slot source then loads straight into its fa register.
+fn emitFloatArgMoves(allocator: std.mem.Allocator, code: *std.ArrayList(u32), alloc: *const Allocation, float_spill_base: u32, pos: usize, scratch: FReg, moves: []const FloatArgMove) std.mem.Allocator.Error!void {
+    var in_order = true;
+    for (moves, 0..) |earlier, i| {
+        for (moves[i + 1 ..]) |later| switch (floatLocationAt(alloc, later.value, pos)) {
+            .reg => |r| if (r == earlier.dst) {
+                in_order = false;
+            },
+            .slot => {},
+        };
+    }
+    if (in_order) {
+        for (moves) |m| {
+            const src = try reloadFloat(allocator, code, alloc, float_spill_base, m.value, pos, m.d64, scratch);
+            if (src != m.dst) try code.append(allocator, if (m.d64) encode.fmv_d(m.dst, src) else encode.fmv_s(m.dst, src));
+        }
+        return;
+    }
+    var reg_moves: std.ArrayList(Move(FReg)) = .empty;
+    defer reg_moves.deinit(allocator);
+    for (moves) |m| switch (floatLocationAt(alloc, m.value, pos)) {
+        .reg => |r| try reg_moves.append(allocator, .{ .src = r, .dst = m.dst }),
+        .slot => {},
+    };
+    try parallelMoveFloat(allocator, code, reg_moves.items, float_scratch);
+    for (moves) |m| switch (floatLocationAt(alloc, m.value, pos)) {
+        .reg => {},
+        .slot => |slot| {
+            const off: i12 = @intCast(float_spill_base + slot * 8);
+            try code.append(allocator, if (m.d64) encode.fld(m.dst, .x2, off) else encode.flw(m.dst, .x2, off));
+        },
+    };
+}
+
+/// The number of call arguments that use the float convention. An anonymous variadic float and an
+/// f128 use the integer convention, so they do not count.
+fn callFloatArgCount(func: *const Function, args: []const Value, is_variadic: bool, num_fixed: u32) usize {
+    var count: usize = 0;
+    for (args, 0..) |arg, i| {
+        const ty = func.valueType(arg);
+        if (!isFloat(func, ty) or isQuad(func, ty)) continue;
+        if (is_variadic and i >= num_fixed) continue;
+        count += 1;
+    }
+    return count;
+}
+
+fn hasFloatStackArg(args: []const StackArg) bool {
+    for (args) |arg| if (arg == .float) return true;
+    return false;
+}
+
+/// The float spill base after the call drops sp by `stack_area`. `used` is true when a float
+/// reload happens after the drop, and then every shifted slot offset must fit in 12 bits.
+fn shiftedFloatSpillBase(base: u32, frame_size: i12, stack_area: i12, used: bool) Error!u32 {
+    if (used and @as(i32, frame_size) + stack_area > std.math.maxInt(i12)) return error.Unsupported;
+    return base + @as(u32, @intCast(stack_area));
+}
+
+/// Store the outgoing stack arguments at `8 * index` above the dropped sp. A float source in a slot
+/// reloads into `scratch` from `float_spill_base`, which already includes the sp drop.
+fn storeStackArgs(allocator: std.mem.Allocator, code: *std.ArrayList(u32), alloc: *const Allocation, float_spill_base: u32, pos: usize, scratch: FReg, args: []const StackArg) std.mem.Allocator.Error!void {
+    for (args, 0..) |arg, j| {
+        const off: i12 = @intCast(j * 8);
+        switch (arg) {
+            .int => |src| try code.append(allocator, encode.sd(src, .x2, off)),
+            .float => |f| {
+                const src = try reloadFloat(allocator, code, alloc, float_spill_base, f.value, pos, f.d64, scratch);
+                try code.append(allocator, if (f.d64) encode.fsd(src, .x2, off) else encode.fsw(src, .x2, off));
+            },
+        }
+    }
+}
+
 /// Emit integer register moves as a parallel copy, breaking cycles with `scratch`. This is needed so
 /// swapping two argument registers, for example, is correct.
 fn parallelMoveInt(allocator: std.mem.Allocator, code: *std.ArrayList(u32), moves_in: []const RegMove, scratch: Reg) std.mem.Allocator.Error!void {
@@ -1828,8 +1924,15 @@ fn fixedIntParamCount(func: *const Function) u32 {
     const eparams = func.blockParams(@fromBackingInt(@intCast(0)));
     const n_fixed = @min(func.num_fixed_params, @as(u32, @intCast(eparams.len)));
     var gp: u32 = 0;
+    var fp: u32 = 0;
     for (eparams[0..n_fixed]) |p| {
-        if (!isFloat(func, func.valueType(p))) gp += 1;
+        if (!isFloat(func, func.valueType(p))) {
+            gp += 1;
+        } else {
+            // A float after the 8th takes an integer slot.
+            if (fp >= 8) gp += 1;
+            fp += 1;
+        }
     }
     return gp;
 }
@@ -2445,8 +2548,9 @@ fn regDescription(allocator: std.mem.Allocator, func: *const Function, vpu: bool
 
     // --- Entry params: the first 8 int params pin a0..a7 (x10..x17), the first 8 float params pin
     // fa0..fa7 (f10..f17). A vector entry param has no ABI register (riscv64 rejects it downstream),
-    // so it is not pre-colored. Params past the first 8 of a class arrive on the stack and are left
-    // to the translation. int and float use separate ABI counters, matching `allocateRegisters`. ---
+    // so it is not pre-colored. A float param after the 8th uses the integer convention (see
+    // `incomingStackOffset`): a float in an a-register pins that register in class 0, so no int
+    // value takes it at entry. Stack params are left to the translation. ---
     var ef: std.ArrayList(wimmer.FixedAssign) = .empty;
     errdefer ef.deinit(allocator);
     if (func.blockCount() != 0) {
@@ -2471,7 +2575,12 @@ fn regDescription(allocator: std.mem.Allocator, func: *const Function, vpu: bool
                 // native `allocateRegisters` reject (`if (vpu and float_arg >= 6)` below) so both paths
                 // decline the same feature-limit rather than one miscompiling it. Non-vpu keeps fa0..fa7.
                 if (vpu and float_idx >= 6) return error.Unsupported;
-                if (float_idx < 8) try ef.append(allocator, .{ .value = p, .class = 1, .reg = @backingInt(fargReg(float_idx)) });
+                if (float_idx < 8) {
+                    try ef.append(allocator, .{ .value = p, .class = 1, .reg = @backingInt(fargReg(float_idx)) });
+                } else {
+                    if (int_idx < 8) try ef.append(allocator, .{ .value = p, .class = 0, .reg = @backingInt(argReg(int_idx)) });
+                    int_idx += 1;
+                }
                 float_idx += 1;
             } else {
                 if (int_idx < 8) try ef.append(allocator, .{ .value = p, .class = 0, .reg = @backingInt(argReg(int_idx)) });
@@ -2803,33 +2912,24 @@ fn translateAllocation(allocator: std.mem.Allocator, func: *const Function, vpu:
     // here), so reject a vector entry param up front. A 9th+ int param arrives on the stack (the
     // caller's outgoing-argument area) and is modeled: it is recorded in `incoming_stack` below and
     // `emitFromAllocation`'s entry-param loop loads it from that area, restoring the native path's
-    // stack-parameter support. A 9th or later float stack param is still unmodeled (the float
-    // entry-param loop has no incoming-stack load), so it stays rejected. A param placed off its ABI
-    // arg register (a value live across a call, parked in a callee-saved register) and a genuinely
-    // split param are both handled by the class-0/1 arms below and the entry-param setup loop.
+    // stack-parameter support. A 9th or later float param takes the next a-register or stack slot
+    // (see `incomingStackOffset`) and the entry-param loop moves or loads it from there. A param
+    // placed off its ABI arg register (a value live across a call, parked in a callee-saved register)
+    // and a genuinely split param are both handled by the class-0/1 arms below and the entry-param
+    // setup loop.
     if (func.blockCount() != 0) {
-        var int_idx: usize = 0;
         var float_idx: usize = 0;
         for (func.blockParams(@fromBackingInt(@intCast(0)))) |p| {
             const ty = func.valueType(p);
             if (isVector(func, ty)) return error.Unsupported; // no ABI vector register (riscv64 rejects it too)
-            // An f128 param takes an integer a-register PAIR (2xXLEN), so it consumes two int slots of
-            // the ABI counter. Test before `isFloat` (which also matches f128).
-            if (isQuad(func, ty)) {
-                if (int_idx & 1 != 0) int_idx += 1; // lp64d: a 2xXLEN arg uses an even-aligned register pair
-                int_idx += 2;
-                continue;
-            }
-            if (isFloat(func, ty)) {
-                // Match the entry-param pin in `riscv64RegDescription`: in vpu mode fa6/fa7 (f16/f17)
-                // lie in the VPU vector partition, so a 7th/8th float param there would alias a class-3
-                // vector. Reject it. And a 9th+ float stack param is unmodeled here.
-                if (vpu and float_idx >= 6) return error.Unsupported;
-                if (float_idx >= 8) return error.Unsupported; // fp stack params not modeled here
-                float_idx += 1;
-            } else {
-                int_idx += 1;
-            }
+            if (isQuad(func, ty) or !isFloat(func, ty)) continue;
+            // Match the entry-param pin in `riscv64RegDescription`: in vpu mode fa6/fa7 (f16/f17)
+            // lie in the VPU vector partition, so a 7th/8th float param there would alias a class-3
+            // vector. Reject it.
+            if (vpu and float_idx >= 6) return error.Unsupported;
+            // An f16 is held as its f32 widening, which is not its lp64d integer-convention form.
+            if (float_idx >= 8 and isHalf(func, ty)) return error.Unsupported;
+            float_idx += 1;
         }
     }
 
@@ -3010,19 +3110,28 @@ fn translateAllocation(allocator: std.mem.Allocator, func: *const Function, vpu:
     // support (a 10-argument callee, `tests/cases.zig`). The emit-side load only handles a whole-life
     // register home (`alloc.int`). A 9th+ param the shared allocator instead spilled to a slot or split
     // has no incoming-stack load path yet, so reject that rare shape cleanly rather than emit a wrong
-    // read from a nonexistent arg register.
+    // read from a nonexistent arg register. A float stack param is recorded too. Its load handles
+    // every placement. A float after the 8th takes an integer slot, so it advances `int_idx`.
     if (func.blockCount() != 0) {
         var int_idx: usize = 0;
+        var float_idx: usize = 0;
         for (func.blockParams(@fromBackingInt(@intCast(0)))) |p| {
             const ty = func.valueType(p);
             // An f128 param takes an integer a-register PAIR, so advance the counter by two. Test before
-            // the `isFloat` skip below (which also matches f128).
+            // the `isFloat` arm below (which also matches f128).
             if (isQuad(func, ty)) {
                 if (int_idx & 1 != 0) int_idx += 1; // lp64d: a 2xXLEN arg uses an even-aligned register pair
                 int_idx += 2;
                 continue;
             }
-            if (isVector(func, ty) or isFloat(func, ty)) continue;
+            if (isVector(func, ty)) continue;
+            if (isFloat(func, ty)) {
+                float_idx += 1;
+                if (float_idx <= 8) continue;
+                if (int_idx >= 8) try alloc.incoming_stack.put(allocator, p, @intCast(int_idx - 8));
+                int_idx += 1;
+                continue;
+            }
             if (int_idx >= 8) {
                 if (!alloc.int.contains(p)) return error.Unsupported; // slot/split 9th+ param unmodeled
                 try alloc.incoming_stack.put(allocator, p, @intCast(int_idx - 8));
@@ -4275,7 +4384,35 @@ fn emitFromAllocation(allocator: std.mem.Allocator, func: *const Function, caps:
                 ia += 2;
                 continue;
             }
-            if (isFloat(func, func.valueType(p))) {
+            if (isFloat(func, func.valueType(p)) and fa >= 8) {
+                // The integer convention: the bit pattern in an a-register, or a stack slot.
+                const d64 = is64Float(func, func.valueType(p));
+                const home: ?FReg = if (alloc.float_segments.get(p)) |segs| switch (segs[0].loc) {
+                    .reg => |r| r,
+                    .slot => null,
+                } else alloc.float.get(p);
+                const slot_reg = if (ia < 8) argReg(ia) else null;
+                if (home) |r| {
+                    if (slot_reg) |gpr| {
+                        try code.append(allocator, if (d64) encode.fmv_d_x(r, gpr) else encode.fmv_w_x(r, gpr));
+                    } else {
+                        const off = try incomingStackOffset(frame_size, alloc.incoming_stack.get(p).?);
+                        try code.append(allocator, if (d64) encode.fld(r, .x2, off) else encode.flw(r, .x2, off));
+                    }
+                } else {
+                    const slot = if (alloc.float_segments.get(p)) |segs| segs[0].loc.slot else alloc.float_spill.get(p).?;
+                    const dst_off: i12 = @intCast(float_spill_base + slot * 8);
+                    if (slot_reg) |gpr| {
+                        try code.append(allocator, if (d64) encode.sd(gpr, .x2, dst_off) else encode.sw(gpr, .x2, dst_off));
+                    } else {
+                        const off = try incomingStackOffset(frame_size, alloc.incoming_stack.get(p).?);
+                        try code.append(allocator, if (d64) encode.fld(fspill0, .x2, off) else encode.flw(fspill0, .x2, off));
+                        try code.append(allocator, if (d64) encode.fsd(fspill0, .x2, dst_off) else encode.fsw(fspill0, .x2, dst_off));
+                    }
+                }
+                ia += 1;
+                fa += 1;
+            } else if (isFloat(func, func.valueType(p))) {
                 const arg = fargReg(fa);
                 const d64 = is64Float(func, func.valueType(p));
                 if (alloc.float_segments.get(p)) |segs| {
@@ -5431,16 +5568,20 @@ fn emitFromAllocation(allocator: std.mem.Allocator, func: *const Function, caps:
                 .call => |c| {
                     // Place arguments. Integer register args (0-7) go through a
                     // parallel move (so a conflicting permutation of a0-a7 is
-                    // correct). Spilled integer args load from their slot. Integer
-                    // args 9+ store to an outgoing area below sp. Float args move
-                    // directly. More than eight float args, and mixing stack args
-                    // with spilled args, are unsupported.
+                    // correct). Spilled integer args load from their slot. Args
+                    // past the registers store to an outgoing area below sp. Float
+                    // args move directly. A float after the 8th uses the integer
+                    // convention (see `incomingStackOffset`). Mixing stack args
+                    // with spilled integer args is unsupported.
                     var int_moves: std.ArrayList(RegMove) = .empty;
                     defer int_moves.deinit(allocator);
                     var int_spilled: std.ArrayList(struct { dst: Reg, off: i12 }) = .empty;
                     defer int_spilled.deinit(allocator);
-                    var int_stack: std.ArrayList(Reg) = .empty; // register sources for args 9+
+                    var int_stack: std.ArrayList(StackArg) = .empty;
                     defer int_stack.deinit(allocator);
+                    var float_moves: std.ArrayList(FloatArgMove) = .empty;
+                    defer float_moves.deinit(allocator);
+                    const late_float = callFloatArgCount(func, func.valueList(c.args), c.is_variadic, c.num_fixed) > 8;
                     // lp64d variadic rule: an ANONYMOUS float/double argument (index >= num_fixed) is
                     // passed in the next integer a-register (or on the stack), not an f-register. It is
                     // bit-copied out of its f-register with `fmv.x.{w,d}` AFTER the integer permutation
@@ -5469,21 +5610,21 @@ fn emitFromAllocation(allocator: std.mem.Allocator, func: *const Function, caps:
                             continue;
                         }
                         const anonymous = c.is_variadic and arg_idx >= c.num_fixed;
-                        if (isFloat(func, func.valueType(arg)) and anonymous) {
-                            // Anonymous float/double -> next integer a-register (lp64d). Overflow to
-                            // the integer stack area is not handled yet (no test needs it).
-                            if (int_i >= 8) return error.Unsupported;
-                            try anon_float.append(allocator, .{ .arg = arg, .dst = argReg(int_i), .d64 = is64Float(func, func.valueType(arg)) });
-                            int_i += 1;
-                        } else if (isFloat(func, func.valueType(arg))) {
-                            if (float_i >= 8) return error.Unsupported;
+                        const is_float = isFloat(func, func.valueType(arg));
+                        if (is_float and (anonymous or float_i >= 8)) {
+                            // Anonymous float/double, or a float with no free fa register: the
+                            // integer convention (lp64d), the next a-register or a stack slot.
+                            if (isHalf(func, func.valueType(arg))) return error.Unsupported;
                             const d = is64Float(func, func.valueType(arg));
-                            const dst = fargReg(float_i);
-                            // A spilled float arg reloads into the scratch, then moves to the arg
-                            // register (the scratch is never an arg register, so it cannot clobber a
-                            // not-yet-placed arg).
-                            const src = try reloadFloat(allocator, &code, alloc, float_spill_base, arg, inst_pos, d, fspill0);
-                            if (src != dst) try code.append(allocator, if (d) encode.fmv_d(dst, src) else encode.fmv_s(dst, src));
+                            if (int_i < 8) {
+                                try anon_float.append(allocator, .{ .arg = arg, .dst = argReg(int_i), .d64 = d });
+                            } else {
+                                try int_stack.append(allocator, .{ .float = .{ .value = arg, .d64 = d } });
+                            }
+                            if (!anonymous) float_i += 1;
+                            int_i += 1;
+                        } else if (is_float) {
+                            try float_moves.append(allocator, .{ .value = arg, .dst = fargReg(float_i), .d64 = is64Float(func, func.valueType(arg)) });
                             float_i += 1;
                         } else if (int_i < 8) {
                             const dst = argReg(int_i);
@@ -5494,33 +5635,40 @@ fn emitFromAllocation(allocator: std.mem.Allocator, func: *const Function, caps:
                             int_i += 1;
                         } else {
                             // Stack argument: must be register-resident for now.
-                            try int_stack.append(allocator, switch (intLocationAt(alloc, arg, inst_pos)) {
+                            try int_stack.append(allocator, .{ .int = switch (intLocationAt(alloc, arg, inst_pos)) {
                                 .reg => |r| r,
                                 .slot => return error.Unsupported,
-                            });
+                            } });
                             int_i += 1;
                         }
                     }
                     if (int_stack.items.len != 0 and int_spilled.items.len != 0) return error.Unsupported;
+                    // A spilled float arg reloads into the scratch, which is never an arg register.
+                    // With a float in the integer convention, the fa moves wait until it has read
+                    // its source.
+                    if (!late_float) try emitFloatArgMoves(allocator, &code, alloc, float_spill_base, inst_pos, fspill0, float_moves.items);
 
                     // Reserve the outgoing stack-argument area (16-byte aligned) and
                     // store the args into it, before shuffling the register args.
                     const stack_area: i12 = @intCast(alignUp(@intCast(int_stack.items.len * 8), 16));
+                    // Float reloads after the sp drop read the frame at an offset `stack_area` higher.
+                    const moved_base = try shiftedFloatSpillBase(float_spill_base, frame_size, stack_area, late_float or anon_float.items.len != 0 or hasFloatStackArg(int_stack.items));
                     if (stack_area != 0) {
                         try code.append(allocator, encode.addi(.x2, .x2, -stack_area));
-                        for (int_stack.items, 0..) |src, j| try code.append(allocator, encode.sd(src, .x2, @intCast(j * 8)));
+                        try storeStackArgs(allocator, &code, alloc, moved_base, inst_pos, fspill0, int_stack.items);
                     }
                     try parallelMoveInt(allocator, &code, int_moves.items, spill_scratch0);
                     for (int_spilled.items) |s| try code.append(allocator, encode.ld(s.dst, .x2, s.off));
 
-                    // Anonymous float/double args (lp64d): bit-copy each into its integer a-register
+                    // Float args in integer a-registers (lp64d): bit-copy each into its a-register
                     // now that the integer permutation has read every source register. The float
                     // source (an f-register or a reload of its spill slot) is untouched by the integer
                     // moves above, so it survives to here.
                     for (anon_float.items) |af| {
-                        const src = try reloadFloat(allocator, &code, alloc, float_spill_base, af.arg, inst_pos, af.d64, fspill0);
+                        const src = try reloadFloat(allocator, &code, alloc, moved_base, af.arg, inst_pos, af.d64, fspill0);
                         try code.append(allocator, if (af.d64) encode.fmv_x_d(af.dst, src) else encode.fmv_x_w(af.dst, src));
                     }
+                    if (late_float) try emitFloatArgMoves(allocator, &code, alloc, moved_base, inst_pos, fspill0, float_moves.items);
 
                     // jal ra, <callee>. The target is a relocation.
                     try relocs.append(allocator, .{ .offset = code.items.len, .symbol = func.symbolName(c.symbol) });
@@ -6215,8 +6363,14 @@ fn emitFromAllocation(allocator: std.mem.Allocator, func: *const Function, caps:
                     defer int_moves.deinit(allocator);
                     var int_spilled: std.ArrayList(struct { dst: Reg, off: i12 }) = .empty;
                     defer int_spilled.deinit(allocator);
-                    var int_stack: std.ArrayList(Reg) = .empty; // register sources for args 9+
+                    var int_stack: std.ArrayList(StackArg) = .empty;
                     defer int_stack.deinit(allocator);
+                    // See the direct `.call` arm: a float after the 8th uses the integer convention.
+                    var late_moves: std.ArrayList(struct { arg: Value, dst: Reg, d64: bool }) = .empty;
+                    defer late_moves.deinit(allocator);
+                    var float_moves: std.ArrayList(FloatArgMove) = .empty;
+                    defer float_moves.deinit(allocator);
+                    const late_float = callFloatArgCount(func, func.valueList(cl.args), false, 0) > 8;
                     var int_i: usize = 0;
                     var float_i: usize = 0;
                     for (func.valueList(cl.args)) |arg| {
@@ -6235,12 +6389,18 @@ fn emitFromAllocation(allocator: std.mem.Allocator, func: *const Function, caps:
                             int_i += 2;
                             continue;
                         }
-                        if (isFloat(func, func.valueType(arg))) {
-                            if (float_i >= 8) return error.Unsupported;
+                        if (isFloat(func, func.valueType(arg)) and float_i >= 8) {
+                            if (isHalf(func, func.valueType(arg))) return error.Unsupported;
                             const d = is64Float(func, func.valueType(arg));
-                            const dst = fargReg(float_i);
-                            const src = try reloadFloat(allocator, &code, alloc, float_spill_base, arg, inst_pos, d, fspill0);
-                            if (src != dst) try code.append(allocator, if (d) encode.fmv_d(dst, src) else encode.fmv_s(dst, src));
+                            if (int_i < 8) {
+                                try late_moves.append(allocator, .{ .arg = arg, .dst = argReg(int_i), .d64 = d });
+                            } else {
+                                try int_stack.append(allocator, .{ .float = .{ .value = arg, .d64 = d } });
+                            }
+                            float_i += 1;
+                            int_i += 1;
+                        } else if (isFloat(func, func.valueType(arg))) {
+                            try float_moves.append(allocator, .{ .value = arg, .dst = fargReg(float_i), .d64 = is64Float(func, func.valueType(arg)) });
                             float_i += 1;
                         } else if (int_i < 8) {
                             const dst = argReg(int_i);
@@ -6251,22 +6411,29 @@ fn emitFromAllocation(allocator: std.mem.Allocator, func: *const Function, caps:
                             int_i += 1;
                         } else {
                             // Stack argument: must be register-resident for now.
-                            try int_stack.append(allocator, switch (intLocationAt(alloc, arg, inst_pos)) {
+                            try int_stack.append(allocator, .{ .int = switch (intLocationAt(alloc, arg, inst_pos)) {
                                 .reg => |r| r,
                                 .slot => return error.Unsupported,
-                            });
+                            } });
                             int_i += 1;
                         }
                     }
                     if (int_stack.items.len != 0 and int_spilled.items.len != 0) return error.Unsupported;
+                    if (!late_float) try emitFloatArgMoves(allocator, &code, alloc, float_spill_base, inst_pos, fspill0, float_moves.items);
 
                     const stack_area: i12 = @intCast(alignUp(@intCast(int_stack.items.len * 8), 16));
+                    const moved_base = try shiftedFloatSpillBase(float_spill_base, frame_size, stack_area, late_float);
                     if (stack_area != 0) {
                         try code.append(allocator, encode.addi(.x2, .x2, -stack_area));
-                        for (int_stack.items, 0..) |src, j| try code.append(allocator, encode.sd(src, .x2, @intCast(j * 8)));
+                        try storeStackArgs(allocator, &code, alloc, moved_base, inst_pos, fspill0, int_stack.items);
                     }
                     try parallelMoveInt(allocator, &code, int_moves.items, spill_scratch0);
                     for (int_spilled.items) |s| try code.append(allocator, encode.ld(s.dst, .x2, s.off));
+                    for (late_moves.items) |lm| {
+                        const src = try reloadFloat(allocator, &code, alloc, moved_base, lm.arg, inst_pos, lm.d64, fspill0);
+                        try code.append(allocator, if (lm.d64) encode.fmv_x_d(lm.dst, src) else encode.fmv_x_w(lm.dst, src));
+                    }
+                    if (late_float) try emitFloatArgMoves(allocator, &code, alloc, moved_base, inst_pos, fspill0, float_moves.items);
 
                     // jalr ra, target_reg, 0. Unlike `jal` (a relocatable direct call), the
                     // target is a runtime value already resolved into `target_reg` above.
@@ -6759,9 +6926,13 @@ fn emitFromAllocation(allocator: std.mem.Allocator, func: *const Function, caps:
         }
     }
 
+    const owned_code = try code.toOwnedSlice(allocator);
+    errdefer allocator.free(owned_code);
+    const owned_relocs = try relocs.toOwnedSlice(allocator);
+    errdefer allocator.free(owned_relocs);
     return .{
-        .code = try code.toOwnedSlice(allocator),
-        .relocs = try relocs.toOwnedSlice(allocator),
+        .code = owned_code,
+        .relocs = owned_relocs,
         .lines = try lines.toOwnedSlice(allocator),
     };
 }
