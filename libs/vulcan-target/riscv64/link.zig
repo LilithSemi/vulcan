@@ -271,9 +271,13 @@ pub fn compileModule(allocator: std.mem.Allocator, module: *const Module) Error!
     const data_syms = try layoutData(allocator, module);
     errdefer allocator.free(data_syms);
 
+    const owned_code = try code.toOwnedSlice(allocator);
+    errdefer allocator.free(owned_code);
+    const owned_symbols = try symbols.toOwnedSlice(allocator);
+    errdefer allocator.free(owned_symbols);
     return .{
-        .code = try code.toOwnedSlice(allocator),
-        .symbols = try symbols.toOwnedSlice(allocator),
+        .code = owned_code,
+        .symbols = owned_symbols,
         .data = data_syms,
         .relocs = try external.toOwnedSlice(allocator),
     };

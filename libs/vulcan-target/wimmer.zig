@@ -3179,9 +3179,9 @@ fn buildAllocation(allocator: std.mem.Allocator, func: *const Function, interval
     defer allocator.free(raw_actions);
     result.actions = try orderIntraActions(allocator, raw_actions, desc);
 
-    // Copy the accumulated per-class slot counts into an owned slice for the result.
+    // Copy the accumulated per-class slot counts into an owned slice for the result. The result owns
+    // it from here, so `result.deinit` frees it on a later error.
     const slot_counts = try allocator.alloc(u32, desc.classes.len);
-    errdefer allocator.free(slot_counts);
     std.debug.assert(slots.len == desc.classes.len);
     @memcpy(slot_counts, slots);
     result.slot_count_per_class = slot_counts;
@@ -3344,10 +3344,10 @@ fn resolveDataFlow(
     if (std.debug.runtime_safety and !desc.hosts_critical_edge_moves) try assertNoCriticalEdges(allocator, func);
 
     const bounds = try computeBlockBounds(allocator, func);
-    var live = try LiveIndex.build(allocator, intervals, children);
-    defer live.deinit(allocator);
     defer allocator.free(bounds.from);
     defer allocator.free(bounds.to);
+    var live = try LiveIndex.build(allocator, intervals, children);
+    defer live.deinit(allocator);
 
     var edges: std.ArrayList(EdgeMoves) = .empty;
     errdefer {
