@@ -450,6 +450,21 @@ pub fn build(b: *std.Build) void {
     }) });
     test_step.dependOn(&b.addRunArtifact(matmul_expand_tests).step);
 
+    // Soft-float execution tests: JIT each `vulcan-ir.softfloat` routine for the host and
+    // compare it bit for bit with the host FPU.
+    const softfloat_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("libs/vulcan-target/tests/softfloat.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "vulcan-ir", .module = vulcan_ir },
+            .{ .name = "vulcan-target", .module = vulcan_target },
+        },
+    }) });
+    const run_softfloat = b.addRunArtifact(softfloat_tests);
+    test_step.dependOn(&run_softfloat.step);
+    b.step("test-softfloat", "Run soft-float execution tests").dependOn(&run_softfloat.step);
+
     // The Wasm frontend's tests: structural (parsing + lowering) plus the engine.
     const wasm_tests = b.addTest(.{ .root_module = vulcan_wasm });
     test_step.dependOn(&b.addRunArtifact(wasm_tests).step);
