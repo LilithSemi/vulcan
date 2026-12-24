@@ -9,6 +9,7 @@ const isel = @import("isel.zig");
 const mm = @import("vulcan-opt").microarch;
 
 const Function = ir.function.Function;
+const softfloat = ir.softfloat;
 
 pub const Error = isel.Error;
 
@@ -37,6 +38,9 @@ pub const Module = struct {
     /// When set, `object.writeModule` selects code for this microarch model
     /// instead of the generic default. Null keeps the generic path.
     model: ?*const mm.Model = null,
+    /// With `.soft`, `compileModule` compiles every function for `ModelCaps.floats = .soft`
+    /// and adds the `ir.softfloat` routines they call.
+    floats: softfloat.Floats = .hard,
 
     pub fn deinit(self: *Module, allocator: std.mem.Allocator) void {
         self.entries.deinit(allocator);
@@ -205,6 +209,48 @@ fn findSymbol(symbols: []const Symbol, name: []const u8) ?usize {
     return null;
 }
 
+/// Compile `func` onto the end of `code`, recording its start and globalizing its relocs.
+fn appendFunction(
+    allocator: std.mem.Allocator,
+    code: *std.ArrayList(u32),
+    symbols: *std.ArrayList(Symbol),
+    all_relocs: *std.ArrayList(isel.Reloc),
+    name: []const u8,
+    func: *const Function,
+    caps: isel.ModelCaps,
+) Error!void {
+    const start = code.items.len;
+    var compiled = try isel.compileFunction(allocator, func, caps);
+    defer compiled.deinit(allocator);
+    try code.appendSlice(allocator, compiled.code);
+    try symbols.append(allocator, .{ .name = name, .offset = start });
+    for (compiled.relocs) |r| {
+        // `r.pair` (meaningful only for `.pcrel_lo12`) is a function-local word
+        // index into the same function's code, just like `r.offset` - globalize
+        // it the same way so `applyGlobalReloc` can find the paired `auipc`'s
+        // runtime site directly from the module-global reloc.
+        //
+        // isel emits the `.pcrel_lo12` with an EMPTY `.symbol` (its target is
+        // implied by the paired `auipc`, `isel.zig`'s `.global_addr` arm). But
+        // native.zig's generic in-process reloc loop resolves EVERY carried
+        // reloc's `target_addr` via `map.get(r.symbol)` and errors on a miss, so
+        // a `""` symbol would fail before `applyGlobalReloc` ever runs. Copy the
+        // paired hi20's data-symbol name onto the lo12 here (matching the lo12's
+        // function-local `r.pair` against the paired hi20's `.offset` within this
+        // function's relocs): both hi and lo12 then resolve to the same target T,
+        // and `applyGlobalReloc` computes `(T - auipc_site)` for each. This only
+        // shapes the in-process `Linked.relocs` list; the object.zig/ld.zig qemu
+        // path consumes isel's original relocs, so it is unaffected.
+        const symbol = if (r.kind == .pcrel_lo12) blk: {
+            for (compiled.relocs) |h| {
+                if (h.kind == .pcrel_hi20 and h.offset == r.pair) break :blk h.symbol;
+            }
+            break :blk r.symbol;
+        } else r.symbol;
+        try all_relocs.append(allocator, .{ .offset = start + r.offset, .symbol = symbol, .kind = r.kind, .pair = start + r.pair });
+    }
+}
+
 /// Compile and link every function in `module`.
 pub fn compileModule(allocator: std.mem.Allocator, module: *const Module) Error!Linked {
     var code: std.ArrayList(u32) = .empty;
@@ -214,38 +260,32 @@ pub fn compileModule(allocator: std.mem.Allocator, module: *const Module) Error!
     var all_relocs: std.ArrayList(isel.Reloc) = .empty;
     defer all_relocs.deinit(allocator);
 
-    // Lay out each function, recording its start and globalizing its relocs.
+    const caps: isel.ModelCaps = .{ .floats = module.floats };
     for (module.entries.items) |entry| {
-        const start = code.items.len;
-        var compiled = try isel.compileFunction(allocator, entry.func, .{});
-        defer compiled.deinit(allocator);
-        try code.appendSlice(allocator, compiled.code);
-        try symbols.append(allocator, .{ .name = entry.name, .offset = start });
-        for (compiled.relocs) |r| {
-            // `r.pair` (meaningful only for `.pcrel_lo12`) is a function-local word
-            // index into the same function's code, just like `r.offset` - globalize
-            // it the same way so `applyGlobalReloc` can find the paired `auipc`'s
-            // runtime site directly from the module-global reloc.
-            //
-            // isel emits the `.pcrel_lo12` with an EMPTY `.symbol` (its target is
-            // implied by the paired `auipc`, `isel.zig`'s `.global_addr` arm). But
-            // native.zig's generic in-process reloc loop resolves EVERY carried
-            // reloc's `target_addr` via `map.get(r.symbol)` and errors on a miss, so
-            // a `""` symbol would fail before `applyGlobalReloc` ever runs. Copy the
-            // paired hi20's data-symbol name onto the lo12 here (matching the lo12's
-            // function-local `r.pair` against the paired hi20's `.offset` within this
-            // function's relocs): both hi and lo12 then resolve to the same target T,
-            // and `applyGlobalReloc` computes `(T - auipc_site)` for each. This only
-            // shapes the in-process `Linked.relocs` list; the object.zig/ld.zig qemu
-            // path consumes isel's original relocs, so it is unaffected.
-            const symbol = if (r.kind == .pcrel_lo12) blk: {
-                for (compiled.relocs) |h| {
-                    if (h.kind == .pcrel_hi20 and h.offset == r.pair) break :blk h.symbol;
-                }
-                break :blk r.symbol;
-            } else r.symbol;
-            try all_relocs.append(allocator, .{ .offset = start + r.offset, .symbol = symbol, .kind = r.kind, .pair = start + r.pair });
-        }
+        try appendFunction(allocator, &code, &symbols, &all_relocs, entry.name, entry.func, caps);
+    }
+
+    // The routines must outlive the relocations that borrow their symbol names.
+    var routines: [std.enums.values(softfloat.Routine).len]Function = undefined;
+    var routine_count: usize = 0;
+    defer for (routines[0..routine_count]) |*f| f.deinit();
+    switch (module.floats) {
+        .hard => {},
+        .soft => {
+            var roots: softfloat.Set = .empty;
+            for (all_relocs.items) |r| {
+                if (r.kind != .call or findSymbol(symbols.items, r.symbol) != null) continue;
+                if (softfloat.Routine.fromSymbol(r.symbol)) |routine| roots.insert(routine);
+            }
+            var it = softfloat.closure(roots).iterator();
+            while (it.next()) |routine| {
+                if (findSymbol(symbols.items, routine.symbol()) != null) continue;
+                routines[routine_count] = try softfloat.build(allocator, routine);
+                routine_count += 1;
+                const func = &routines[routine_count - 1];
+                try appendFunction(allocator, &code, &symbols, &all_relocs, routine.symbol(), func, caps);
+            }
+        },
     }
 
     // Resolve intra-module calls to a real `jal`, keeping external calls AND every

@@ -13,10 +13,21 @@ const types = @import("types.zig");
 const Function = function.Function;
 const Block = function.Block;
 const Value = function.Value;
+const Inst = function.Inst;
+const Opcode = function.Opcode;
 const BinOp = function.BinOp;
 const CmpOp = function.CmpOp;
 const Type = types.Type;
 const Error = std.mem.Allocator.Error;
+
+/// Where a target keeps floating-point values.
+pub const Floats = enum {
+    /// In float registers, computed with the F and D instructions.
+    hard,
+    /// As bit patterns in integer registers, computed with the routines here.
+    /// The calling convention is the integer one (lp64).
+    soft,
+};
 
 const sign_bit: u64 = 0x8000_0000;
 const abs_mask: u64 = 0x7FFF_FFFF;
@@ -153,6 +164,297 @@ pub fn build(allocator: std.mem.Allocator, routine: Routine) Error!Function {
         .sqrtsf2 => try genSqrt(&g),
     }
     return func;
+}
+
+fn intKind(signedness: std.builtin.Signedness, bits: u16) types.TypeKind {
+    return .{ .int = .{ .signedness = signedness, .bits = bits } };
+}
+
+pub const LowerError = Error || error{Unsupported};
+
+/// Rewrite `func` for `Floats.soft`, so no value keeps a float type. An f32 becomes an
+/// `i32` and an f64 an `i64`, parameters and results included. f32 arithmetic, compares,
+/// conversions and sqrt become calls to the routines here. Constants, loads, stores,
+/// selects and moves keep their bits. f64 only converts to and from f32.
+///
+/// Returns `error.Unsupported` for f16, f128, a float in a vector or aggregate, other f64
+/// arithmetic, and float rounding ops. `func` is then partly rewritten, so run this on a copy.
+pub fn lower(allocator: std.mem.Allocator, func: *Function) LowerError!void {
+    for (0..func.valueCount()) |i| {
+        const ty = func.valueType(@fromBackingInt(@intCast(i)));
+        switch (func.types.type_kind(ty)) {
+            .float => |f| switch (f) {
+                .f32, .f64 => {},
+                .f16, .f128 => return error.Unsupported,
+            },
+            else => if (containsFloat(&func.types, ty)) return error.Unsupported,
+        }
+    }
+    const carriers: Carriers = .{
+        .i32 = try func.types.intern(intKind(.signed, 32)),
+        .i64 = try func.types.intern(intKind(.signed, 64)),
+    };
+
+    var order: std.ArrayList(Inst) = .empty;
+    defer order.deinit(allocator);
+    for (0..func.blockCount()) |bi| {
+        const block: Block = @fromBackingInt(@intCast(bi));
+        const old = try allocator.dupe(Inst, func.blockInsts(block));
+        defer allocator.free(old);
+        order.clearRetainingCapacity();
+        for (old) |inst| {
+            const replaced = try lowerInst(allocator, func, inst, &order, carriers);
+            if (!replaced) try order.append(allocator, inst);
+        }
+        try func.setBlockInsts(block, order.items);
+    }
+
+    for (0..func.valueCount()) |i| {
+        const value: Value = @fromBackingInt(@intCast(i));
+        func.setValueType(value, carriers.of(func, func.valueType(value)));
+    }
+}
+
+/// The integer types that carry float bits.
+const Carriers = struct {
+    i32: Type,
+    i64: Type,
+
+    fn of(c: Carriers, func: *const Function, ty: Type) Type {
+        return switch (func.types.type_kind(ty)) {
+            .float => |f| switch (f) {
+                .f32 => c.i32,
+                .f64 => c.i64,
+                .f16, .f128 => unreachable,
+            },
+            else => ty,
+        };
+    }
+};
+
+fn containsFloat(table: *const types.TypeTable, ty: Type) bool {
+    return switch (table.type_kind(ty)) {
+        .float => true,
+        .vector => |v| containsFloat(table, v.elem),
+        .array => |a| containsFloat(table, a.elem),
+        .slice => |s| containsFloat(table, s.elem),
+        .@"struct" => |fields| for (fields) |field| {
+            if (containsFloat(table, field)) break true;
+        } else false,
+        .bool, .int, .ptr => false,
+    };
+}
+
+fn floatOf(func: *const Function, v: Value) ?types.FloatKind {
+    return switch (func.types.type_kind(func.valueType(v))) {
+        .float => |f| f,
+        else => null,
+    };
+}
+
+/// Lower one instruction. Returns true when replacement instructions went to `order`
+/// and the old one must be dropped.
+fn lowerInst(
+    allocator: std.mem.Allocator,
+    func: *Function,
+    inst: Inst,
+    order: *std.ArrayList(Inst),
+    carriers: Carriers,
+) LowerError!bool {
+    const result = func.instResult(inst);
+    switch (func.opcode(inst)) {
+        .fconst => |v| {
+            const bits: i64 = switch (floatOf(func, result.?).?) {
+                .f32 => @as(i32, @bitCast(@as(f32, @floatCast(v)))),
+                .f64 => @bitCast(v),
+                .f16, .f128 => unreachable,
+            };
+            func.opcodeMut(inst).* = .{ .iconst = bits };
+            return false;
+        },
+        .arith => |a| {
+            const kind = floatOf(func, a.lhs) orelse return false;
+            if (kind != .f32) return error.Unsupported;
+            const routine: Routine = switch (a.op) {
+                .add => .addsf3,
+                .sub => .subsf3,
+                .mul => .mulsf3,
+                .div => .divsf3,
+                .rem, .bit_and, .bit_or, .bit_xor, .shl, .shr, .mulh => return error.Unsupported,
+            };
+            const call = try emitCall(allocator, func, order, routine, func.valueType(result.?), &.{ a.lhs, a.rhs });
+            func.replaceAllUses(result.?, call);
+            return true;
+        },
+        .arith_imm => |a| {
+            if (floatOf(func, a.lhs) != null) return error.Unsupported;
+            return false;
+        },
+        .icmp => |c| {
+            const kind = floatOf(func, c.lhs) orelse return false;
+            if (kind != .f32) return error.Unsupported;
+            const routine: Routine = switch (c.op) {
+                .eq => .eqsf2,
+                .ne => .nesf2,
+                .lt => .ltsf2,
+                .le => .lesf2,
+                .gt => .gtsf2,
+                .ge => .gesf2,
+            };
+            const status = try emitCall(allocator, func, order, routine, carriers.i32, &.{ c.lhs, c.rhs });
+            const zero = try emitInst(allocator, func, order, carriers.i32, .{ .iconst = 0 });
+            const cmp = try emitInst(allocator, func, order, func.valueType(result.?), .{
+                .icmp = .{ .op = c.op, .lhs = status, .rhs = zero },
+            });
+            func.replaceAllUses(result.?, cmp);
+            return true;
+        },
+        .convert => |cv| {
+            const lowered = try lowerConvert(allocator, func, order, cv.value, result.?) orelse return false;
+            func.replaceAllUses(result.?, lowered);
+            return true;
+        },
+        .unary => |u| switch (u.op) {
+            .reinterpret => {
+                const src = floatOf(func, u.value);
+                const dst = floatOf(func, result.?);
+                if (src == null and dst == null) return false;
+                const from = carriers.of(func, func.valueType(u.value));
+                const to = carriers.of(func, func.valueType(result.?));
+                if (from == to) {
+                    func.replaceAllUses(result.?, u.value);
+                    return true;
+                }
+                // The bits stay, only the integer type changes.
+                func.opcodeMut(inst).* = .{ .convert = .{ .value = u.value } };
+                return false;
+            },
+            .sqrt => {
+                const kind = floatOf(func, u.value) orelse return false;
+                if (kind != .f32) return error.Unsupported;
+                const call = try emitCall(allocator, func, order, .sqrtsf2, func.valueType(result.?), &.{u.value});
+                func.replaceAllUses(result.?, call);
+                return true;
+            },
+            .ceil, .floor, .trunc, .nearest => {
+                if (floatOf(func, u.value) != null) return error.Unsupported;
+                return false;
+            },
+        },
+        .call => |c| return rejectFloatPieces(c.ret_regs, c.ret_pieces),
+        .call_indirect => |c| return rejectFloatPieces(c.ret_regs, c.ret_pieces),
+        .va_arg => |va| {
+            if (containsFloat(&func.types, va.ty)) return error.Unsupported;
+            return false;
+        },
+        .atomic_rmw => |rmw| {
+            if (floatOf(func, rmw.value) != null) return error.Unsupported;
+            return false;
+        },
+        .matmul => |m| switch (m.dtype) {
+            .fp32, .fp16 => return error.Unsupported,
+            .int8, .uint8 => return false,
+        },
+        .fconst128,
+        .decode_low_float,
+        .encode_low_float,
+        .dequantize_nvfp4,
+        .quantize_nvfp4,
+        => return error.Unsupported,
+        .iconst,
+        .select,
+        .struct_new,
+        .extract,
+        .alloca,
+        .global_addr,
+        .load,
+        .store,
+        .prefetch,
+        .va_start,
+        .va_end,
+        .dot,
+        .reduce,
+        .splat,
+        .barrier,
+        .@"if",
+        => return false,
+    }
+}
+
+fn rejectFloatPieces(count: u8, pieces: [4]function.RetPiece) LowerError!bool {
+    for (pieces[0..count]) |piece| {
+        if (piece.fp) return error.Unsupported;
+    }
+    return false;
+}
+
+/// The replacement for `convert value` with result `result`, or null when no float is involved.
+fn lowerConvert(
+    allocator: std.mem.Allocator,
+    func: *Function,
+    order: *std.ArrayList(Inst),
+    value: Value,
+    result: Value,
+) LowerError!?Value {
+    const src = floatOf(func, value);
+    const dst = floatOf(func, result);
+    if (src == null and dst == null) return null;
+    if (src != null and dst != null) {
+        if (src.? == dst.?) return null;
+        const routine: Routine = if (src.? == .f32) .extendsfdf2 else .truncdfsf2;
+        return try emitCall(allocator, func, order, routine, func.valueType(result), &.{value});
+    }
+    if (dst) |kind| {
+        if (kind != .f32) return error.Unsupported;
+        const int: types.Int = switch (func.types.type_kind(func.valueType(value))) {
+            .bool => .{ .signedness = .unsigned, .bits = 1 },
+            .int => |int| int,
+            .float, .ptr, .vector, .@"struct", .array, .slice => return error.Unsupported,
+        };
+        if (int.bits > 64) return error.Unsupported;
+        const wide = int.bits > 32;
+        const routine: Routine = switch (int.signedness) {
+            .signed => if (wide) .floatdisf else .floatsisf,
+            .unsigned => if (wide) .floatundisf else .floatunsisf,
+        };
+        const arg = try convertTo(allocator, func, order, value, intKind(int.signedness, if (wide) 64 else 32));
+        return try emitCall(allocator, func, order, routine, func.valueType(result), &.{arg});
+    }
+    if (src.? != .f32) return error.Unsupported;
+    const int = switch (func.types.type_kind(func.valueType(result))) {
+        .int => |int| int,
+        .bool, .float, .ptr, .vector, .@"struct", .array, .slice => return error.Unsupported,
+    };
+    if (int.bits > 64) return error.Unsupported;
+    const wide = int.bits > 32;
+    const routine: Routine = switch (int.signedness) {
+        .signed => if (wide) .fixsfdi else .fixsfsi,
+        .unsigned => if (wide) .fixunssfdi else .fixunssfsi,
+    };
+    const call_t = try func.types.intern(intKind(int.signedness, if (wide) 64 else 32));
+    const call = try emitCall(allocator, func, order, routine, call_t, &.{value});
+    return try convertTo(allocator, func, order, call, .{ .int = int });
+}
+
+/// `value` converted to `kind`, or `value` itself when it already has that type.
+fn convertTo(allocator: std.mem.Allocator, func: *Function, order: *std.ArrayList(Inst), value: Value, kind: types.TypeKind) Error!Value {
+    const ty = try func.types.intern(kind);
+    if (func.valueType(value) == ty) return value;
+    return emitInst(allocator, func, order, ty, .{ .convert = .{ .value = value } });
+}
+
+/// A detached `call routine(args) : ty` appended to `order`. A float argument or result
+/// type stays until the retype at the end of `lower` turns it into its carrier.
+fn emitCall(allocator: std.mem.Allocator, func: *Function, order: *std.ArrayList(Inst), routine: Routine, ty: Type, args: []const Value) Error!Value {
+    const symbol = try func.internSymbol(routine.symbol());
+    const list = try func.internValues(args);
+    return emitInst(allocator, func, order, ty, .{ .call = .{ .symbol = symbol, .args = list } });
+}
+
+fn emitInst(allocator: std.mem.Allocator, func: *Function, order: *std.ArrayList(Inst), ty: Type, op: Opcode) Error!Value {
+    const value = try func.createInst(ty, op);
+    try order.append(allocator, func.definingInst(value).?);
+    return value;
 }
 
 /// Emits into one function and tracks the current block. Most work happens in `u64`,
@@ -668,4 +970,171 @@ test "closure follows calls through every level" {
     try testing.expect(set.contains(.floatdisf) and set.contains(.floatundisf));
     try testing.expectEqual(@as(usize, 1), closure(Set.initOne(.mulsf3)).count());
     try testing.expect(closure(Set.initOne(.subsf3)).contains(.addsf3));
+}
+
+fn expectNoFloatTypes(func: *const Function) !void {
+    for (0..func.valueCount()) |i| {
+        const kind = func.types.type_kind(func.valueType(@fromBackingInt(@intCast(i))));
+        try testing.expect(kind != .float);
+    }
+}
+
+fn callNames(func: *const Function, out: *[8][]const u8) [][]const u8 {
+    var n: usize = 0;
+    for (0..func.blockCount()) |bi| {
+        for (func.blockInsts(@fromBackingInt(@intCast(bi)))) |inst| switch (func.opcode(inst)) {
+            .call => |c| {
+                out[n] = func.symbolName(c.symbol);
+                n += 1;
+            },
+            else => {},
+        };
+    }
+    return out[0..n];
+}
+
+test "lower turns f32 arithmetic into routine calls and f32 values into i32" {
+    var f = Function.init(testing.allocator);
+    defer f.deinit();
+    const t = try f.types.intern(.{ .float = .f32 });
+    const b = try f.appendBlock();
+    const x = try f.appendBlockParam(b, t);
+    const y = try f.appendBlockParam(b, t);
+    const sum = try f.appendInst(b, t, .{ .arith = .{ .op = .add, .lhs = x, .rhs = y } });
+    const product = try f.appendInst(b, t, .{ .arith = .{ .op = .mul, .lhs = sum, .rhs = y } });
+    const root = try f.appendInst(b, t, .{ .unary = .{ .op = .sqrt, .value = product } });
+    f.setTerminator(b, .{ .ret = function.Ret.one(root) });
+
+    try lower(testing.allocator, &f);
+    try expectNoFloatTypes(&f);
+    var names: [8][]const u8 = undefined;
+    const calls = callNames(&f, &names);
+    try testing.expectEqual(@as(usize, 3), calls.len);
+    try testing.expectEqualStrings("__vulcan_addsf3", calls[0]);
+    try testing.expectEqualStrings("__vulcan_mulsf3", calls[1]);
+    try testing.expectEqualStrings("__vulcan_sqrtsf2", calls[2]);
+    var diags = try verify.verify(testing.allocator, &f, .low);
+    defer diags.deinit();
+    try testing.expect(diags.ok());
+}
+
+test "lower gives an f32 constant its bit pattern" {
+    var f = Function.init(testing.allocator);
+    defer f.deinit();
+    const t = try f.types.intern(.{ .float = .f32 });
+    const b = try f.appendBlock();
+    const c = try f.appendInst(b, t, .{ .fconst = -1.5 });
+    f.setTerminator(b, .{ .ret = function.Ret.one(c) });
+    try lower(testing.allocator, &f);
+    try expectNoFloatTypes(&f);
+    const op = f.opcode(f.blockInsts(b)[0]);
+    try testing.expectEqual(@as(i64, @as(i32, @bitCast(@as(f32, -1.5)))), op.iconst);
+}
+
+test "lower tests a compare status against zero with the same relation" {
+    var f = Function.init(testing.allocator);
+    defer f.deinit();
+    const t = try f.types.intern(.{ .float = .f32 });
+    const bool_t = try f.types.intern(.bool);
+    const b = try f.appendBlock();
+    const x = try f.appendBlockParam(b, t);
+    const y = try f.appendBlockParam(b, t);
+    const lt = try f.appendInst(b, bool_t, .{ .icmp = .{ .op = .le, .lhs = x, .rhs = y } });
+    const pick = try f.appendInst(b, t, .{ .select = .{ .cond = lt, .then = x, .@"else" = y } });
+    f.setTerminator(b, .{ .ret = function.Ret.one(pick) });
+    try lower(testing.allocator, &f);
+    try expectNoFloatTypes(&f);
+    var names: [8][]const u8 = undefined;
+    const calls = callNames(&f, &names);
+    try testing.expectEqual(@as(usize, 1), calls.len);
+    try testing.expectEqualStrings("__vulcan_lesf2", calls[0]);
+    const insts = f.blockInsts(b);
+    try testing.expectEqual(CmpOp.le, f.opcode(insts[2]).icmp.op);
+    try testing.expectEqual(@as(i64, 0), f.opcode(insts[1]).iconst);
+}
+
+test "lower picks the conversion routine from the integer width and sign" {
+    const cases = [_]struct { int: types.TypeKind, to_float: []const u8, from_float: []const u8 }{
+        .{ .int = intKind(.signed, 32), .to_float = "__vulcan_floatsisf", .from_float = "__vulcan_fixsfsi" },
+        .{ .int = intKind(.unsigned, 32), .to_float = "__vulcan_floatunsisf", .from_float = "__vulcan_fixunssfsi" },
+        .{ .int = intKind(.signed, 64), .to_float = "__vulcan_floatdisf", .from_float = "__vulcan_fixsfdi" },
+        .{ .int = intKind(.unsigned, 64), .to_float = "__vulcan_floatundisf", .from_float = "__vulcan_fixunssfdi" },
+        .{ .int = intKind(.signed, 16), .to_float = "__vulcan_floatsisf", .from_float = "__vulcan_fixsfsi" },
+    };
+    for (cases) |case| {
+        var f = Function.init(testing.allocator);
+        defer f.deinit();
+        const t = try f.types.intern(.{ .float = .f32 });
+        const int_t = try f.types.intern(case.int);
+        const b = try f.appendBlock();
+        const x = try f.appendBlockParam(b, int_t);
+        const as_float = try f.appendInst(b, t, .{ .convert = .{ .value = x } });
+        const back = try f.appendInst(b, int_t, .{ .convert = .{ .value = as_float } });
+        f.setTerminator(b, .{ .ret = function.Ret.one(back) });
+        try lower(testing.allocator, &f);
+        try expectNoFloatTypes(&f);
+        var names: [8][]const u8 = undefined;
+        const calls = callNames(&f, &names);
+        try testing.expectEqual(@as(usize, 2), calls.len);
+        try testing.expectEqualStrings(case.to_float, calls[0]);
+        try testing.expectEqualStrings(case.from_float, calls[1]);
+        var diags = try verify.verify(testing.allocator, &f, .low);
+        defer diags.deinit();
+        try testing.expect(diags.ok());
+    }
+}
+
+test "lower drops a reinterpret between f32 and its carrier and keeps an f64 round trip" {
+    var f = Function.init(testing.allocator);
+    defer f.deinit();
+    const t = try f.types.intern(.{ .float = .f32 });
+    const d = try f.types.intern(.{ .float = .f64 });
+    const i32_t = try f.types.intern(intKind(.signed, 32));
+    const b = try f.appendBlock();
+    const x = try f.appendBlockParam(b, t);
+    const wide = try f.appendInst(b, d, .{ .convert = .{ .value = x } });
+    const narrow = try f.appendInst(b, t, .{ .convert = .{ .value = wide } });
+    const bits = try f.appendInst(b, i32_t, .{ .unary = .{ .op = .reinterpret, .value = narrow } });
+    f.setTerminator(b, .{ .ret = function.Ret.one(bits) });
+    try lower(testing.allocator, &f);
+    try expectNoFloatTypes(&f);
+    var names: [8][]const u8 = undefined;
+    const calls = callNames(&f, &names);
+    try testing.expectEqual(@as(usize, 2), calls.len);
+    try testing.expectEqualStrings("__vulcan_extendsfdf2", calls[0]);
+    try testing.expectEqualStrings("__vulcan_truncdfsf2", calls[1]);
+    try testing.expectEqual(@as(usize, 2), f.blockInsts(b).len);
+}
+
+test "lower returns Unsupported for float work the routines do not cover" {
+    const Shape = enum { f64_add, f16_value, f128_value, vector, floor, f64_from_int };
+    for (std.enums.values(Shape)) |shape| {
+        var f = Function.init(testing.allocator);
+        defer f.deinit();
+        const b = try f.appendBlock();
+        const r = switch (shape) {
+            .f64_add => blk: {
+                const t = try f.types.intern(.{ .float = .f64 });
+                const x = try f.appendBlockParam(b, t);
+                break :blk try f.appendInst(b, t, .{ .arith = .{ .op = .add, .lhs = x, .rhs = x } });
+            },
+            .f16_value => try f.appendBlockParam(b, try f.types.intern(.{ .float = .f16 })),
+            .f128_value => try f.appendBlockParam(b, try f.types.intern(.{ .float = .f128 })),
+            .vector => blk: {
+                const elem = try f.types.intern(.{ .float = .f32 });
+                break :blk try f.appendBlockParam(b, try f.types.intern(.{ .vector = .{ .elem = elem, .len = 4 } }));
+            },
+            .floor => blk: {
+                const t = try f.types.intern(.{ .float = .f32 });
+                const x = try f.appendBlockParam(b, t);
+                break :blk try f.appendInst(b, t, .{ .unary = .{ .op = .floor, .value = x } });
+            },
+            .f64_from_int => blk: {
+                const x = try f.appendBlockParam(b, try f.types.intern(intKind(.signed, 32)));
+                break :blk try f.appendInst(b, try f.types.intern(.{ .float = .f64 }), .{ .convert = .{ .value = x } });
+            },
+        };
+        f.setTerminator(b, .{ .ret = function.Ret.one(r) });
+        try testing.expectError(error.Unsupported, lower(testing.allocator, &f));
+    }
 }

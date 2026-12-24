@@ -6,7 +6,8 @@ for several targets, with no LLVM dependency: its own register allocators, linke
 ## Targets
 
 - **AArch64** (A64 + NEON): native JIT, ELF objects, linker, runnable ELF executables
-- **RISC-V** (RV64 + RVV): ELF objects, linker, JIT
+- **RISC-V** (RV64 + RVV): ELF objects, linker, JIT. The JIT also has a soft-float mode
+  (`floats = .soft`) for cores with no F or D extension, such as rv64imac.
 - **x86-64** (SSE/SSE2 + AVX) and **x86-32**: ELF objects, linker, JIT
 - **NVIDIA SASS** (compute and graphics): encoder and instruction selection
 - **Netlists**: categorical theory on IR to yosys netlists

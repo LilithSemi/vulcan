@@ -17,6 +17,7 @@
 const std = @import("std");
 const function = @import("function.zig");
 const types = @import("types.zig");
+const softfloat = @import("softfloat.zig");
 
 const Function = function.Function;
 const Value = function.Value;
@@ -40,11 +41,13 @@ pub const symbols = [_][]const u8{
 };
 
 /// The static soft-fp literal whose text equals `name`, or null if `name` is not one of this
-/// pass's soft-fp symbols. The returned slice has static lifetime.
+/// pass's soft-fp symbols. A `softfloat` routine name, which `softfloat.lower` adds, also
+/// matches. The returned slice has static lifetime.
 pub fn staticName(name: []const u8) ?[]const u8 {
     for (symbols) |s| {
         if (std.mem.eql(u8, s, name)) return s;
     }
+    if (softfloat.Routine.fromSymbol(name)) |routine| return routine.symbol();
     return null;
 }
 

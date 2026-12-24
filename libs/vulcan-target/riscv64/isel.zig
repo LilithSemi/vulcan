@@ -3107,11 +3107,9 @@ fn translateAllocation(allocator: std.mem.Allocator, func: *const Function, vpu:
     // Record the stack index of every 9th+ int entry param, so `emitFromAllocation`'s entry-param loop
     // loads it from the caller's outgoing-argument area (`frame_size + idx*8`) rather than an ABI arg
     // register (there is none for the 9th onward). This restores the native path's stack-parameter
-    // support (a 10-argument callee, `tests/cases.zig`). The emit-side load only handles a whole-life
-    // register home (`alloc.int`). A 9th+ param the shared allocator instead spilled to a slot or split
-    // has no incoming-stack load path yet, so reject that rare shape cleanly rather than emit a wrong
-    // read from a nonexistent arg register. A float stack param is recorded too. Its load handles
-    // every placement. A float after the 8th takes an integer slot, so it advances `int_idx`.
+    // support (a 10-argument callee, `tests/cases.zig`). The load handles every placement: a register
+    // home, a split, or a spill slot. A float stack param is recorded too. A float after the 8th takes
+    // an integer slot, so it advances `int_idx`.
     if (func.blockCount() != 0) {
         var int_idx: usize = 0;
         var float_idx: usize = 0;
@@ -3132,10 +3130,7 @@ fn translateAllocation(allocator: std.mem.Allocator, func: *const Function, vpu:
                 int_idx += 1;
                 continue;
             }
-            if (int_idx >= 8) {
-                if (!alloc.int.contains(p)) return error.Unsupported; // slot/split 9th+ param unmodeled
-                try alloc.incoming_stack.put(allocator, p, @intCast(int_idx - 8));
-            }
+            if (int_idx >= 8) try alloc.incoming_stack.put(allocator, p, @intCast(int_idx - 8));
             int_idx += 1;
         }
     }
@@ -3551,6 +3546,10 @@ pub const ModelCaps = struct {
     /// arm: a forward regression guard proving the invariant the macro-op fusion depends on holds,
     /// not a byte-changing fold. False (or true) never changes emission.
     fuse_addr_hi_lo: bool = false,
+    /// `.soft` keeps every float as integer bits and calls the `ir.softfloat` routines, so the
+    /// code has no F, D or V instruction and passes floats in integer registers (lp64). The
+    /// caller links the routines in, as `link.compileModule` does.
+    floats: ir.softfloat.Floats = .hard,
 };
 
 // RV64 adds can write over a dying source. For an FMA, prefer the addend
@@ -3954,6 +3953,15 @@ fn compileFunctionInternal(allocator: std.mem.Allocator, func: *const Function, 
     // every other backend runs this shared expansion before isel.
     _ = try ir.expand.expandVectorLanes(allocator, &work);
 
+    // Soft floats leave no float value, so the f128 pass below then finds nothing.
+    switch (caps.floats) {
+        .hard => {},
+        .soft => {
+            if (caps.vpu or caps.zfh) return error.Unsupported;
+            try ir.softfloat.lower(allocator, &work);
+        },
+    }
+
     // Lower binary128 arithmetic, compares, conversions, and sqrt to soft-fp libcalls on the clone,
     // before any numbering or edge splitting, so the call clobbers and the f128 GPR-pair argument
     // placement are visible to the allocator. f128 data movement stays native and is emitted below.
@@ -4040,10 +4048,11 @@ fn compileFunctionInternal(allocator: std.mem.Allocator, func: *const Function, 
 
 /// The `func`-owned symbol string equal to `name`. Every emitted relocation names a callee or global
 /// the function interned (a `call`/`global_addr`'s `symbol` indexes `func`'s symbol table), so a match
-/// normally exists there. A soft-fp libcall symbol (`__addtf3`, ...) is added to the CLONE by
-/// `softfp.lower`, not the caller's `func`, so it has no match here: it is one of the pass's static
-/// string literals, which outlive every `Compiled`, so fall back to that literal. Any other miss is a
-/// codegen bug, not a runtime condition.
+/// normally exists there. A soft-fp libcall symbol (`__addtf3`, ...) or a soft-float routine symbol
+/// (`__vulcan_addsf3`, ...) is added to the CLONE by `softfp.lower` or `softfloat.lower`, not the
+/// caller's `func`, so it has no match here: it is one of the static string literals, which outlive
+/// every `Compiled`, so fall back to that literal. Any other miss is a codegen bug, not a runtime
+/// condition.
 fn rebindSymbolName(func: *const Function, name: []const u8) []const u8 {
     var i: u32 = 0;
     while (i < func.symbolCount()) : (i += 1) {
@@ -4433,6 +4442,22 @@ fn emitFromAllocation(allocator: std.mem.Allocator, func: *const Function, caps:
                     try storeFloat(allocator, &code, alloc, float_spill_base, p, 0, d64, arg);
                 }
                 fa += 1;
+            } else if (ia >= 8 and alloc.int.get(p) == null) {
+                // A 9th or later int param that the allocator split or spilled: load it from the
+                // caller's outgoing argument area into its first location.
+                const off = try incomingStackOffset(frame_size, alloc.incoming_stack.get(p).?);
+                const first: union(enum) { reg: Reg, slot: u32 } = if (alloc.segments.get(p)) |segs| switch (segs[0].loc) {
+                    .reg => |r| .{ .reg = r },
+                    .slot => |s| .{ .slot = s },
+                } else .{ .slot = alloc.int_spill.get(p).? };
+                switch (first) {
+                    .reg => |r| try code.append(allocator, encode.ld(r, .x2, off)),
+                    .slot => |slot| {
+                        try code.append(allocator, encode.ld(spill_scratch0, .x2, off));
+                        try code.append(allocator, encode.sd(spill_scratch0, .x2, @intCast(spill_base + slot * 8)));
+                    },
+                }
+                ia += 1;
             } else {
                 const arg = argReg(ia);
                 if (alloc.segments.get(p)) |segs| {

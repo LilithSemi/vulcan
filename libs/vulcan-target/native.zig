@@ -188,9 +188,40 @@ pub fn jitModuleData(allocator: std.mem.Allocator, funcs: []const ModuleFunction
 /// naming neither fails closed with `error.UndefinedSymbol` rather than leaving a
 /// placeholder address live.
 pub fn jitModuleDataWith(allocator: std.mem.Allocator, provider: Provider, funcs: []const ModuleFunction, data: []const ModuleData) Error!JittedModule {
+    return jitModuleDataWithOptions(allocator, provider, funcs, data, .{});
+}
+
+/// Code generation choices for the `jitModule*Options` entry points. The defaults give the
+/// same code as the entry points without options.
+pub const JitOptions = struct {
+    /// `.soft` makes code with no float instructions that passes floats in integer
+    /// registers, and links in the `vulcan-ir` soft-float routines it calls. Only a
+    /// riscv64 host supports it, other hosts return `error.Unsupported`.
+    floats: ir.softfloat.Floats = .hard,
+};
+
+/// Like `jitModule`, with `options`.
+pub fn jitModuleOptions(allocator: std.mem.Allocator, funcs: []const ModuleFunction, options: JitOptions) Error!JittedModule {
+    return jitModuleDataWithOptions(allocator, @import("jit_platform.zig").default_provider, funcs, &.{}, options);
+}
+
+/// Like `jitModuleDataWith`, with `options`.
+pub fn jitModuleDataWithOptions(
+    allocator: std.mem.Allocator,
+    provider: Provider,
+    funcs: []const ModuleFunction,
+    data: []const ModuleData,
+    options: JitOptions,
+) Error!JittedModule {
     var m = backend.link.Module{};
     defer m.deinit(allocator);
     if (comptime arch == .aarch64) m.abi = hostAbi();
+    if (comptime arch == .riscv64) {
+        m.floats = options.floats;
+    } else switch (options.floats) {
+        .hard => {},
+        .soft => return error.Unsupported,
+    }
     for (funcs) |f| try m.addFunction(allocator, f.name, f.func);
     for (data) |d| switch (d.kind) {
         .rodata => try m.addDataRelocs(allocator, d.name, d.bytes, d.relocs),
@@ -721,6 +752,22 @@ test "native: an indirect call with stack args keeps rsp 16-aligned (x86_64)" {
     try std.testing.expectEqual(@as(i64, 8), try runIndirectCall(allocator, 7, addr)); // one stack arg, padded
     try std.testing.expectEqual(@as(i64, 8), try runIndirectCall(allocator, 8, addr)); // two stack args, exact
     try std.testing.expectEqual(@as(i64, 8), try runIndirectCall(allocator, 9, addr)); // three stack args, padded
+}
+
+test "native: soft floats need a riscv64 host" {
+    if (arch == .riscv64) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var func = Function.init(allocator);
+    defer func.deinit();
+    const t = try func.types.intern(.{ .float = .f32 });
+    const b = try func.appendBlock();
+    const x = try func.appendBlockParam(b, t);
+    func.setTerminator(b, .{ .ret = ir.function.Ret.one(x) });
+    const funcs: []const ModuleFunction = &.{.{ .name = "f", .func = &func }};
+    try std.testing.expectError(error.Unsupported, jitModuleOptions(allocator, funcs, .{ .floats = .soft }));
+    var jm = try jitModuleOptions(allocator, funcs, .{ .floats = .hard });
+    defer jm.deinit();
+    try std.testing.expectEqual(@as(f32, 2.5), jm.entry(*const fn (f32) callconv(.c) f32, "f").?(2.5));
 }
 
 test "native: jitModule links functions with no data globals" {

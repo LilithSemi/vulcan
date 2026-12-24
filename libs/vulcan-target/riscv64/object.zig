@@ -326,6 +326,8 @@ fn appendModelAttributes(allocator: std.mem.Allocator, sections: *std.ArrayList(
 /// Undefined targets become undefined globals. The shared `object_emit.emit` writes the ELF
 /// bytes. The caller owns the result.
 pub fn writeModule(allocator: std.mem.Allocator, module: *const link.Module) Error![]u8 {
+    // An object has no copy of the soft-float routines yet.
+    if (module.floats == .soft) return error.Unsupported;
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -448,6 +450,8 @@ pub fn writeModule(allocator: std.mem.Allocator, module: *const link.Module) Err
 /// self-consistent across the per-function sections. So a debugger reads function names, ranges,
 /// typed signatures, and source lines on real RISC-V objects.
 pub fn writeModuleWithDebug(allocator: std.mem.Allocator, module: *const link.Module, source_file: []const u8) Error![]u8 {
+    // An object has no copy of the soft-float routines yet.
+    if (module.floats == .soft) return error.Unsupported;
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
