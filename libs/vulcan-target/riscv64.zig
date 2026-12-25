@@ -92,6 +92,7 @@ const tests = struct {
     pub const float_edges = @import("riscv64/tests/float_edges.zig");
     pub const vector_params = @import("riscv64/tests/vector_params.zig");
     pub const soft_floats = @import("riscv64/tests/soft_floats.zig");
+    pub const no_vector = @import("riscv64/tests/no_vector.zig");
     pub const float_unary = @import("riscv64/tests/float_unary.zig");
     pub const int_spill = @import("riscv64/tests/int_spill.zig");
     pub const addrfold = @import("riscv64/tests/addrfold.zig");

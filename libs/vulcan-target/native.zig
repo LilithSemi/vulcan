@@ -198,6 +198,9 @@ pub const JitOptions = struct {
     /// registers, and links in the `vulcan-ir` soft-float routines it calls. Only a
     /// riscv64 host supports it, other hosts return `error.Unsupported`.
     floats: ir.softfloat.Floats = .hard,
+    /// False makes a riscv64 host return `error.Unsupported` for a function with a vector
+    /// value, so the code runs on a host with no V extension. Other hosts ignore it.
+    rvv: bool = true,
 };
 
 /// Like `jitModule`, with `options`.
@@ -218,6 +221,7 @@ pub fn jitModuleDataWithOptions(
     if (comptime arch == .aarch64) m.abi = hostAbi();
     if (comptime arch == .riscv64) {
         m.floats = options.floats;
+        m.rvv = options.rvv;
     } else switch (options.floats) {
         .hard => {},
         .soft => return error.Unsupported,

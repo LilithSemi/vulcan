@@ -354,7 +354,8 @@ pub fn writeModule(allocator: std.mem.Allocator, module: *const link.Module) Err
     // unique for the string table.
     var aux_counter: usize = 0;
 
-    const caps: isel.ModelCaps = if (module.model) |m| isel.capsForModel(m) else .{};
+    var caps: isel.ModelCaps = if (module.model) |m| isel.capsForModel(m) else .{};
+    caps.rvv = caps.rvv and module.rvv;
     for (module.entries.items) |entry| {
         var compiled = try isel.compileFunction(allocator, entry.func, caps);
         defer compiled.deinit(allocator);
@@ -474,7 +475,8 @@ pub fn writeModuleWithDebug(allocator: std.mem.Allocator, module: *const link.Mo
     var func_high: std.ArrayList(u64) = .empty;
     var text_off: u64 = 0;
 
-    const caps: isel.ModelCaps = if (module.model) |m| isel.capsForModel(m) else .{};
+    var caps: isel.ModelCaps = if (module.model) |m| isel.capsForModel(m) else .{};
+    caps.rvv = caps.rvv and module.rvv;
     for (module.entries.items) |entry| {
         var compiled = try isel.compileFunction(allocator, entry.func, caps);
         defer compiled.deinit(allocator);

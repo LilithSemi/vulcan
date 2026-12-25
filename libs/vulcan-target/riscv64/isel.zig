@@ -3781,6 +3781,10 @@ pub const ModelCaps = struct {
     /// code has no F, D or V instruction and passes floats in integer registers (lp64). The
     /// caller links the routines in, as `link.compileModule` does.
     floats: ir.softfloat.Floats = .hard,
+    /// Lower vector values to RVV. When false, a function with a vector value returns
+    /// `error.Unsupported`, so the code has no V instruction. `vpu` puts vectors on the VPU
+    /// instead, so this flag has no effect when `vpu` is set.
+    rvv: bool = true,
 };
 
 // RV64 adds can write over a dying source. For an FMA, prefer the addend
@@ -3953,6 +3957,7 @@ pub fn capsForModel(model: *const mm.Model) ModelCaps {
         // Belt-and-suspenders with model.zig's validate rule: shift_add needs Zba or XTheadBa.
         .fuse_shift_add = model.fuses(.shift_add) and (model.features.riscv64.zba or model.features.riscv64.xtheadba),
         .fuse_addr_hi_lo = model.fuses(.addr_hi_lo),
+        .rvv = model.features.riscv64.v,
     };
 }
 
@@ -4167,6 +4172,14 @@ fn movesVectorThroughCallOrRet(func: *const Function) bool {
     return false;
 }
 
+fn usesVector(func: *const Function) bool {
+    for (0..func.valueCount()) |i| {
+        const value: Value = @fromBackingInt(@intCast(i));
+        if (isVector(func, func.valueType(value))) return true;
+    }
+    return false;
+}
+
 fn compileFunctionInternal(allocator: std.mem.Allocator, func: *const Function, caps: ModelCaps, spill_evidence: ?*LowFloatSpillEvidence) Error!Compiled {
     // f16 lowering has two modes (see `ModelCaps.zfh`). Software emulation (no Zfh, the default):
     // an f16 is held as its f32 widening in a float register and every boundary rounds via the
@@ -4224,6 +4237,9 @@ fn compileFunctionInternal(allocator: std.mem.Allocator, func: *const Function, 
     // `rebindSymbolName` re-points the soft-fp reloc names (added to the clone, whose storage frees on
     // return) to `ir.softfp.staticName`'s static literals.
     _ = try ir.softfp.lower(allocator, &work);
+
+    // Every RVV instruction comes from a class 2 value, so no vector value means no RVV.
+    if (!caps.rvv and !caps.vpu and usesVector(&work)) return error.Unsupported;
 
     // Split edges first, before any numbering is built. Two passes, exactly as the differential entries
     // do: `ir.critical_edge` splits every genuinely critical edge (giving the resolver a block for its

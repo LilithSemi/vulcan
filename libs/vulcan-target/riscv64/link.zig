@@ -41,6 +41,9 @@ pub const Module = struct {
     /// With `.soft`, `compileModule` compiles every function for `ModelCaps.floats = .soft`
     /// and adds the `ir.softfloat` routines they call.
     floats: softfloat.Floats = .hard,
+    /// False compiles every function for `ModelCaps.rvv = false`, so a function with a
+    /// vector value returns `error.Unsupported`.
+    rvv: bool = true,
 
     pub fn deinit(self: *Module, allocator: std.mem.Allocator) void {
         self.entries.deinit(allocator);
@@ -260,7 +263,7 @@ pub fn compileModule(allocator: std.mem.Allocator, module: *const Module) Error!
     var all_relocs: std.ArrayList(isel.Reloc) = .empty;
     defer all_relocs.deinit(allocator);
 
-    const caps: isel.ModelCaps = .{ .floats = module.floats };
+    const caps: isel.ModelCaps = .{ .floats = module.floats, .rvv = module.rvv };
     for (module.entries.items) |entry| {
         try appendFunction(allocator, &code, &symbols, &all_relocs, entry.name, entry.func, caps);
     }
