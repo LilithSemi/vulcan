@@ -865,17 +865,50 @@ fn storeFloat(allocator: std.mem.Allocator, code: *std.ArrayList(u32), alloc: *c
     }
 }
 
-/// Emit an exact u32-to-f32 bit reinterpret for already-resolved allocator locations. Integer and
-/// float spill slots use their established eight-byte frame strides, while the actual float load or
-/// store is 32-bit. Keeping this helper location-driven makes every resident/spilled combination
-/// explicit and independently testable.
-fn emitU32ToF32Reinterpret(
+/// The integer side of an `fcvt` for `ty`, or null when no `fcvt` reads or writes it. A value of
+/// 32 bits or fewer lives sign- or zero-extended by its signedness, so the word forms cover it.
+fn convertIntFormat(func: *const Function, ty: ir.types.Type) ?encode.IntFormat {
+    return switch (func.types.type_kind(ty)) {
+        .bool => .wu,
+        .int => |i| if (i.bits <= 32)
+            (if (i.signedness == .unsigned) .wu else .w)
+        else if (i.bits == 64)
+            (if (i.signedness == .unsigned) .lu else .l)
+        else
+            null,
+        else => null,
+    };
+}
+
+/// Whether a reinterpret between `float_ty` and `int_ty` is the 64-bit form, or null when the pair
+/// is not f32 with a 32-bit integer or f64 with a 64-bit integer.
+fn reinterpretIsDouble(func: *const Function, float_ty: ir.types.Type, int_ty: ir.types.Type) ?bool {
+    const bits = switch (func.types.type_kind(int_ty)) {
+        .int => |i| i.bits,
+        else => return null,
+    };
+    return switch (func.types.type_kind(float_ty)) {
+        .float => |f| switch (f) {
+            .f32 => if (bits == 32) false else null,
+            .f64 => if (bits == 64) true else null,
+            else => null,
+        },
+        else => null,
+    };
+}
+
+/// Emit an exact integer-to-float bit reinterpret for already-resolved allocator locations. `d64`
+/// picks the 64-bit form (`fmv.d.x`, `fsd`), else the 32-bit one. Integer and float spill slots use
+/// their established eight-byte frame strides. Keeping this helper location-driven makes every
+/// resident/spilled combination explicit and independently testable.
+fn emitIntToFloatReinterpret(
     allocator: std.mem.Allocator,
     code: *std.ArrayList(u32),
     spill_base: u32,
     float_spill_base: u32,
     src: IntLoc,
     dst: FloatLoc,
+    d64: bool,
     float_tmp: FReg,
 ) std.mem.Allocator.Error!void {
     const rs = switch (src) {
@@ -889,29 +922,37 @@ fn emitU32ToF32Reinterpret(
         .reg => |r| r,
         .slot => float_tmp,
     };
-    try code.append(allocator, encode.fmv_w_x(rd, rs));
+    try code.append(allocator, if (d64) encode.fmv_d_x(rd, rs) else encode.fmv_w_x(rd, rs));
     switch (dst) {
         .reg => {},
-        .slot => |slot| try code.append(allocator, encode.fsw(rd, .x2, @intCast(float_spill_base + slot * 8))),
+        .slot => |slot| {
+            const off: i12 = @intCast(float_spill_base + slot * 8);
+            try code.append(allocator, if (d64) encode.fsd(rd, .x2, off) else encode.fsw(rd, .x2, off));
+        },
     }
 }
 
-/// Emit an exact f32-to-u32 bit reinterpret for already-resolved allocator locations. `fmv.x.w`
-/// sign-extends bit 31 to XLEN on RV64, so the shift pair explicitly clears the upper 32 bits before
-/// the value can participate in unsigned arithmetic, widening, spilling, or an integer return.
-fn emitF32ToU32Reinterpret(
+/// Emit an exact float-to-integer bit reinterpret for already-resolved allocator locations. `fmv.x.w`
+/// sign-extends bit 31 to XLEN on RV64, which is the register form of an i32. For a u32,
+/// `zero_extend` adds a shift pair that clears the upper 32 bits before the value can participate
+/// in unsigned arithmetic, widening, spilling, or an integer return.
+fn emitFloatToIntReinterpret(
     allocator: std.mem.Allocator,
     code: *std.ArrayList(u32),
     spill_base: u32,
     float_spill_base: u32,
     src: FloatLoc,
     dst: IntLoc,
+    d64: bool,
+    zero_extend: bool,
     float_tmp: FReg,
 ) std.mem.Allocator.Error!void {
+    std.debug.assert(!(d64 and zero_extend));
     const rs = switch (src) {
         .reg => |r| r,
         .slot => |slot| blk: {
-            try code.append(allocator, encode.flw(float_tmp, .x2, @intCast(float_spill_base + slot * 8)));
+            const off: i12 = @intCast(float_spill_base + slot * 8);
+            try code.append(allocator, if (d64) encode.fld(float_tmp, .x2, off) else encode.flw(float_tmp, .x2, off));
             break :blk float_tmp;
         },
     };
@@ -919,9 +960,11 @@ fn emitF32ToU32Reinterpret(
         .reg => |r| r,
         .slot => spill_scratch0,
     };
-    try code.append(allocator, encode.fmv_x_w(rd, rs));
-    try code.append(allocator, encode.slli(rd, rd, 32));
-    try code.append(allocator, encode.srli(rd, rd, 32));
+    try code.append(allocator, if (d64) encode.fmv_x_d(rd, rs) else encode.fmv_x_w(rd, rs));
+    if (zero_extend) {
+        try code.append(allocator, encode.slli(rd, rd, 32));
+        try code.append(allocator, encode.srli(rd, rd, 32));
+    }
     switch (dst) {
         .reg => {},
         .slot => |slot| try code.append(allocator, encode.sd(rd, .x2, @intCast(spill_base + slot * 8))),
@@ -984,6 +1027,118 @@ fn emitSpillSafeIntSelect(
 
     code.items[branch_at] = encode.beq(cond, .x0, @intCast((else_at - branch_at) * 4));
     code.items[jump_at] = encode.jal(.x0, @intCast((end_at - jump_at) * 4));
+}
+
+fn emitFloatSelectArm(
+    allocator: std.mem.Allocator,
+    code: *std.ArrayList(u32),
+    float_spill_base: u32,
+    src: FloatLoc,
+    dst: FloatLoc,
+    d64: bool,
+    src_tmp: FReg,
+    dst_tmp: FReg,
+) std.mem.Allocator.Error!void {
+    const rs = switch (src) {
+        .reg => |r| r,
+        .slot => |slot| blk: {
+            const off: i12 = @intCast(float_spill_base + slot * 8);
+            try code.append(allocator, if (d64) encode.fld(src_tmp, .x2, off) else encode.flw(src_tmp, .x2, off));
+            break :blk src_tmp;
+        },
+    };
+    const rd = switch (dst) {
+        .reg => |r| r,
+        .slot => dst_tmp,
+    };
+    if (rd != rs) try code.append(allocator, if (d64) encode.fmv_d(rd, rs) else encode.fmv_s(rd, rs));
+    switch (dst) {
+        .reg => {},
+        .slot => |slot| {
+            const off: i12 = @intCast(float_spill_base + slot * 8);
+            try code.append(allocator, if (d64) encode.fsd(rd, .x2, off) else encode.fsw(rd, .x2, off));
+        },
+    }
+}
+
+/// Emit a scalar float select with an integer condition. Like `emitSpillSafeIntSelect`, only the
+/// chosen arm is reloaded, so no operand or result has to stay resident.
+fn emitSpillSafeFloatSelect(
+    allocator: std.mem.Allocator,
+    code: *std.ArrayList(u32),
+    spill_base: u32,
+    float_spill_base: u32,
+    cond_loc: IntLoc,
+    then_loc: FloatLoc,
+    else_loc: FloatLoc,
+    dst_loc: FloatLoc,
+    d64: bool,
+    src_tmp: FReg,
+    dst_tmp: FReg,
+) std.mem.Allocator.Error!void {
+    const cond = switch (cond_loc) {
+        .reg => |r| r,
+        .slot => |slot| blk: {
+            try code.append(allocator, encode.ld(spill_scratch0, .x2, @intCast(spill_base + slot * 8)));
+            break :blk spill_scratch0;
+        },
+    };
+    const branch_at = code.items.len;
+    try code.append(allocator, encode.beq(cond, .x0, 0));
+    try emitFloatSelectArm(allocator, code, float_spill_base, then_loc, dst_loc, d64, src_tmp, dst_tmp);
+    const jump_at = code.items.len;
+    try code.append(allocator, encode.jal(.x0, 0));
+    const else_at = code.items.len;
+    try emitFloatSelectArm(allocator, code, float_spill_base, else_loc, dst_loc, d64, src_tmp, dst_tmp);
+    const end_at = code.items.len;
+
+    code.items[branch_at] = encode.beq(cond, .x0, @intCast((else_at - branch_at) * 4));
+    code.items[jump_at] = encode.jal(.x0, @intCast((end_at - jump_at) * 4));
+}
+
+/// Round `rs` to an integral float with rounding mode `rm` into `rd`. A magnitude at or above
+/// 2^23 (f32) or 2^52 (f64) is already integral, and NaN and infinity have the top exponent, so
+/// those skip the convert and copy through. The convert result goes into `tmp` when `rd` is `rs`,
+/// because `fsgnj` reads the source sign after the convert. That keeps a negative zero result,
+/// for example ceil(-0.5). `scratch` is an integer register the sequence clobbers.
+pub fn emitRoundToIntegral(
+    allocator: std.mem.Allocator,
+    code: *std.ArrayList(u32),
+    rd: FReg,
+    rs: FReg,
+    tmp: FReg,
+    scratch: Reg,
+    d64: bool,
+    rm: encode.RoundingMode,
+) std.mem.Allocator.Error!void {
+    std.debug.assert(tmp != rs);
+    if (d64) {
+        try code.append(allocator, encode.fmv_x_d(scratch, rs));
+        try code.append(allocator, encode.slli(scratch, scratch, 1));
+        try code.append(allocator, encode.srli(scratch, scratch, 53));
+        try code.append(allocator, encode.sltiu(scratch, scratch, 1023 + 52));
+    } else {
+        // `fmv.x.w` sign-extends, so the shift pair drops bit 31 and the copies above it.
+        try code.append(allocator, encode.fmv_x_w(scratch, rs));
+        try code.append(allocator, encode.slli(scratch, scratch, 33));
+        try code.append(allocator, encode.srli(scratch, scratch, 56));
+        try code.append(allocator, encode.sltiu(scratch, scratch, 127 + 23));
+    }
+    if (rd != rs) try code.append(allocator, if (d64) encode.fmv_d(rd, rs) else encode.fmv_s(rd, rs));
+    const branch_at = code.items.len;
+    try code.append(allocator, encode.beq(scratch, .x0, 0));
+    const work = if (rd == rs) tmp else rd;
+    if (d64) {
+        try code.append(allocator, encode.fcvt_int_d(scratch, rs, .l, rm));
+        try code.append(allocator, encode.fcvt_d_int(work, scratch, .l));
+        try code.append(allocator, encode.fsgnj_d(work, work, rs));
+    } else {
+        try code.append(allocator, encode.fcvt_int_s(scratch, rs, .l, rm));
+        try code.append(allocator, encode.fcvt_s_int(work, scratch, .l));
+        try code.append(allocator, encode.fsgnj_s(work, work, rs));
+    }
+    if (work != rd) try code.append(allocator, if (d64) encode.fmv_d(rd, work) else encode.fmv_s(rd, work));
+    code.items[branch_at] = encode.beq(scratch, .x0, @intCast((code.items.len - branch_at) * 4));
 }
 
 /// The sp-relative byte offset of f128 value `v`'s LOW 64-bit half in its 16-byte class-4 slot (the
@@ -4966,8 +5121,13 @@ fn emitFromAllocation(allocator: std.mem.Allocator, func: *const Function, caps:
                         // A float-typed integer constant (a zero-init). Materialize the
                         // bits and move them into the float register, never an integer
                         // register the value was never assigned.
-                        if (is64Float(func, func.valueType(res))) return error.Unsupported;
                         const fr = dstFloat(alloc, res, inst_pos, fspill0);
+                        if (is64Float(func, func.valueType(res))) {
+                            try loadImm64(allocator, &code, scratch_reg, @bitCast(c));
+                            try code.append(allocator, encode.fmv_d_x(fr, scratch_reg));
+                            try storeFloat(allocator, &code, alloc, float_spill_base, res, inst_pos, true, fr);
+                            continue;
+                        }
                         // Native f16 (Zfh): a float-typed integer constant is a zero-init, so move
                         // its low 16 bits into the float register NaN-boxed (`fmv.h.x`). Moving the
                         // f32-widening bits with `fmv.w.x` would leave an invalid NaN-box that the
@@ -5091,7 +5251,24 @@ fn emitFromAllocation(allocator: std.mem.Allocator, func: *const Function, caps:
                     if (fuse_addr_hi_lo) std.debug.assert(code.items.len == hi + 2);
                 },
                 .select => |sel| {
-                    if (isFloat(func, func.valueType(sel.then))) return error.Unsupported; // float select: later
+                    const sel_ty = func.valueType(sel.then);
+                    if (isFloat(func, sel_ty)) {
+                        if (isQuad(func, sel_ty) or isHalf(func, sel_ty)) return error.Unsupported;
+                        try emitSpillSafeFloatSelect(
+                            allocator,
+                            &code,
+                            spill_base,
+                            float_spill_base,
+                            intLocationAt(alloc, sel.cond, inst_pos),
+                            floatLocationAt(alloc, sel.then, inst_pos),
+                            floatLocationAt(alloc, sel.@"else", inst_pos),
+                            floatLocationAt(alloc, func.instResult(inst).?, inst_pos),
+                            is64Float(func, sel_ty),
+                            fspill1,
+                            fspill0,
+                        );
+                        continue;
+                    }
                     try emitSpillSafeIntSelect(
                         allocator,
                         &code,
@@ -5103,35 +5280,58 @@ fn emitFromAllocation(allocator: std.mem.Allocator, func: *const Function, caps:
                     );
                 },
                 .unary => |u| {
-                    if (u.op != .reinterpret) return error.Unsupported;
                     const result = func.instResult(inst).?;
                     const src_ty = func.valueType(u.value);
                     const dst_ty = func.valueType(result);
+                    if (u.op != .reinterpret) {
+                        // f16 and f128 math has no lowering here, as on aarch64.
+                        const d = switch (func.types.type_kind(dst_ty)) {
+                            .float => |f| switch (f) {
+                                .f32 => false,
+                                .f64 => true,
+                                else => return error.Unsupported,
+                            },
+                            else => return error.Unsupported,
+                        };
+                        const rs = try reloadFloat(allocator, &code, alloc, float_spill_base, u.value, inst_pos, d, fspill0);
+                        const rd = dstFloat(alloc, result, inst_pos, fspill1);
+                        switch (u.op) {
+                            .sqrt => try code.append(allocator, if (d) encode.fsqrt_d(rd, rs) else encode.fsqrt_s(rd, rs)),
+                            .floor => try emitRoundToIntegral(allocator, &code, rd, rs, fspill1, scratch_reg, d, .rdn),
+                            .ceil => try emitRoundToIntegral(allocator, &code, rd, rs, fspill1, scratch_reg, d, .rup),
+                            .trunc => try emitRoundToIntegral(allocator, &code, rd, rs, fspill1, scratch_reg, d, .rtz),
+                            .nearest => try emitRoundToIntegral(allocator, &code, rd, rs, fspill1, scratch_reg, d, .rne),
+                            .reinterpret => unreachable,
+                        }
+                        try storeFloat(allocator, &code, alloc, float_spill_base, result, inst_pos, d, rd);
+                        continue;
+                    }
                     const src_float = isFloat(func, src_ty);
                     const dst_float = isFloat(func, dst_ty);
                     if (src_float == dst_float) return error.Unsupported;
                     if (src_float) {
-                        if (!isUnsignedInt(func, dst_ty) or intBits(func, dst_ty) != 32 or
-                            isHalf(func, src_ty) or is64Float(func, src_ty) or isQuad(func, src_ty)) return error.Unsupported;
-                        try emitF32ToU32Reinterpret(
+                        const d = reinterpretIsDouble(func, src_ty, dst_ty) orelse return error.Unsupported;
+                        try emitFloatToIntReinterpret(
                             allocator,
                             &code,
                             spill_base,
                             float_spill_base,
                             floatLocationAt(alloc, u.value, inst_pos),
                             intLocationAt(alloc, result, inst_pos),
+                            d,
+                            !d and isUnsignedInt(func, dst_ty),
                             fspill0,
                         );
                     } else {
-                        if (!isUnsignedInt(func, src_ty) or intBits(func, src_ty) != 32 or
-                            isHalf(func, dst_ty) or is64Float(func, dst_ty) or isQuad(func, dst_ty)) return error.Unsupported;
-                        try emitU32ToF32Reinterpret(
+                        const d = reinterpretIsDouble(func, dst_ty, src_ty) orelse return error.Unsupported;
+                        try emitIntToFloatReinterpret(
                             allocator,
                             &code,
                             spill_base,
                             float_spill_base,
                             intLocationAt(alloc, u.value, inst_pos),
                             floatLocationAt(alloc, result, inst_pos),
+                            d,
                             fspill0,
                         );
                     }
@@ -5149,9 +5349,8 @@ fn emitFromAllocation(allocator: std.mem.Allocator, func: *const Function, caps:
                     const src_half = isHalf(func, src_ty);
                     const dst_half = isHalf(func, dst_ty);
                     if (src_float and dst_float) {
-                        // Float -> float. Only conversions involving f16 are lowered here. A plain
-                        // f32<->f64 convert is still deferred (falls through to Unsupported below).
-                        // An f16 is held as its f32 widening, so the single-precision view is shared.
+                        // Float -> float. In the software f16 path an f16 is held as its f32
+                        // widening, so the single-precision view is shared.
                         if (src_half and !dst_half) {
                             // f16 -> f32 / f16 -> f64.
                             const rs = try reloadFloat(allocator, &code, alloc, float_spill_base, cv.value, inst_pos, false, fspill0);
@@ -5186,7 +5385,17 @@ fn emitFromAllocation(allocator: std.mem.Allocator, func: *const Function, caps:
                             }
                             try storeFloat(allocator, &code, alloc, float_spill_base, result, inst_pos, false, rd);
                         } else {
-                            return error.Unsupported; // f32<->f64 (no f16) not yet lowered
+                            if (src_half) return error.Unsupported;
+                            const src_d = is64Float(func, src_ty);
+                            const dst_d = is64Float(func, dst_ty);
+                            const rs = try reloadFloat(allocator, &code, alloc, float_spill_base, cv.value, inst_pos, src_d, fspill0);
+                            const rd = dstFloat(alloc, result, inst_pos, fspill0);
+                            if (src_d != dst_d) {
+                                try code.append(allocator, if (dst_d) encode.fcvt_d_s(rd, rs) else encode.fcvt_s_d(rd, rs));
+                            } else if (rd != rs) {
+                                try code.append(allocator, if (dst_d) encode.fmv_d(rd, rs) else encode.fmv_s(rd, rs));
+                            }
+                            try storeFloat(allocator, &code, alloc, float_spill_base, result, inst_pos, dst_d, rd);
                         }
                     } else if (src_float == dst_float) {
                         // int <-> int width change. Widening extends by the source signedness
@@ -5224,14 +5433,12 @@ fn emitFromAllocation(allocator: std.mem.Allocator, func: *const Function, caps:
                             .slot => |slot| try code.append(allocator, encode.sd(rd, .x2, @intCast(spill_base + slot * 8))),
                         }
                     } else if (dst_float) {
-                        // integer -> float, only a 32-bit signed source for now.
-                        if (!isWord(func, src_ty)) return error.Unsupported;
-                        // A spilled integer source has no reload path here yet: reject cleanly rather
-                        // than panic. Resident in every currently-compiling case (byte-identical).
-                        const rs = switch (intLocationAt(alloc, cv.value, inst_pos)) {
-                            .reg => |r| r,
-                            .slot => return error.Unsupported,
-                        };
+                        // An f16 result keeps the 32-bit signed source form.
+                        const format = if (dst_half)
+                            (if (isWord(func, src_ty)) encode.IntFormat.w else return error.Unsupported)
+                        else
+                            convertIntFormat(func, src_ty) orelse return error.Unsupported;
+                        const rs = try reloadInt(allocator, &code, alloc, spill_base, cv.value, inst_pos, spill_scratch0);
                         const rd = dstFloat(alloc, result, inst_pos, fspill0);
                         if (zfh and dst_half) {
                             // Native int -> f16: one single-rounded convert straight to a native half
@@ -5241,17 +5448,21 @@ fn emitFromAllocation(allocator: std.mem.Allocator, func: *const Function, caps:
                             // Software int-to-f16 goes through f32 (fcvt.s.w) then rounds to half.
                             // int-to-f32/f64 is the direct fcvt. `is64Float(f16)` is false, so f16
                             // picks the s-form.
-                            try code.append(allocator, if (is64Float(func, dst_ty)) encode.fcvt_d_w(rd, rs) else encode.fcvt_s_w(rd, rs));
+                            try code.append(allocator, if (is64Float(func, dst_ty)) encode.fcvt_d_int(rd, rs, format) else encode.fcvt_s_int(rd, rs, format));
                             if (dst_half) try emitRoundToHalf(allocator, &code, rd, fspill0, fspill1);
                         }
                         try storeFloat(allocator, &code, alloc, float_spill_base, result, inst_pos, is64Float(func, dst_ty), rd);
                     } else {
-                        // float -> integer, only a 32-bit signed destination for now.
-                        if (!isWord(func, dst_ty)) return error.Unsupported;
+                        // An f16 source keeps the 32-bit signed result form.
+                        const format = if (src_half)
+                            (if (isWord(func, dst_ty)) encode.IntFormat.w else return error.Unsupported)
+                        else
+                            convertIntFormat(func, dst_ty) orelse return error.Unsupported;
                         const rs = try reloadFloat(allocator, &code, alloc, float_spill_base, cv.value, inst_pos, is64Float(func, src_ty), fspill0);
-                        const rd = switch (intLocationAt(alloc, result, inst_pos)) {
+                        const rd_loc = intLocationAt(alloc, result, inst_pos);
+                        const rd = switch (rd_loc) {
                             .reg => |r| r,
-                            .slot => return error.Unsupported,
+                            .slot => spill_scratch0,
                         };
                         if (zfh and src_half) {
                             // Native f16 -> int: truncate the native half directly (`fcvt.w.h`, rtz).
@@ -5259,7 +5470,16 @@ fn emitFromAllocation(allocator: std.mem.Allocator, func: *const Function, caps:
                         } else {
                             // Software f16 -> int truncates the held f32 directly (the s-form
                             // fcvt.w.s), exact for the half.
-                            try code.append(allocator, if (is64Float(func, src_ty)) encode.fcvt_w_d(rd, rs) else encode.fcvt_w_s(rd, rs));
+                            try code.append(allocator, if (is64Float(func, src_ty)) encode.fcvt_int_d(rd, rs, format, .rtz) else encode.fcvt_int_s(rd, rs, format, .rtz));
+                        }
+                        // `fcvt.wu` sign-extends its 32-bit result, and a u32 lives zero-extended.
+                        if (format == .wu and intBits(func, dst_ty) == 32) {
+                            try code.append(allocator, encode.slli(rd, rd, 32));
+                            try code.append(allocator, encode.srli(rd, rd, 32));
+                        }
+                        switch (rd_loc) {
+                            .reg => {},
+                            .slot => |slot| try code.append(allocator, encode.sd(rd, .x2, @intCast(spill_base + slot * 8))),
                         }
                     }
                 },
@@ -8586,7 +8806,7 @@ test "u32/f32 reinterpret emission covers every resident and spilled location pa
             defer code.deinit(allocator);
             const src: IntLoc = if (src_spilled) .{ .slot = 2 } else .{ .reg = .x10 };
             const dst: FloatLoc = if (dst_spilled) .{ .slot = 3 } else .{ .reg = .f11 };
-            try emitU32ToF32Reinterpret(allocator, &code, spill_base, float_spill_base, src, dst, float_spill_scratch0);
+            try emitIntToFloatReinterpret(allocator, &code, spill_base, float_spill_base, src, dst, false, float_spill_scratch0);
 
             var expected: std.ArrayList(u32) = .empty;
             defer expected.deinit(allocator);
@@ -8605,7 +8825,7 @@ test "u32/f32 reinterpret emission covers every resident and spilled location pa
             defer code.deinit(allocator);
             const src: FloatLoc = if (src_spilled) .{ .slot = 4 } else .{ .reg = .f12 };
             const dst: IntLoc = if (dst_spilled) .{ .slot = 5 } else .{ .reg = .x11 };
-            try emitF32ToU32Reinterpret(allocator, &code, spill_base, float_spill_base, src, dst, float_spill_scratch0);
+            try emitFloatToIntReinterpret(allocator, &code, spill_base, float_spill_base, src, dst, false, true, float_spill_scratch0);
 
             var expected: std.ArrayList(u32) = .empty;
             defer expected.deinit(allocator);

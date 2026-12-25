@@ -760,6 +760,73 @@ pub fn fcvt_s_d(rd: FReg, rs1: FReg) u32 {
     return @as(u32, 0b1010011) | (fnum(rd) << 7) | (@as(u32, 0b111) << 12) | (fnum(rs1) << 15) | (@as(u32, 0b00001) << 20) | (@as(u32, 0b0100000) << 25);
 }
 
+/// The `rm` field of an OP-FP instruction.
+pub const RoundingMode = enum(u3) {
+    /// To nearest, ties to even.
+    rne = 0b000,
+    /// Toward zero.
+    rtz = 0b001,
+    /// Down, toward negative infinity.
+    rdn = 0b010,
+    /// Up, toward positive infinity.
+    rup = 0b011,
+    /// The mode in `frm`.
+    dyn = 0b111,
+};
+
+/// The integer side of an `fcvt`, which sits in the `rs2` field.
+pub const IntFormat = enum(u5) { w = 0, wu = 1, l = 2, lu = 3 };
+
+/// `fcvt.{w,wu,l,lu}.s rd, rs1, rm` (single float to integer).
+pub fn fcvt_int_s(rd: Reg, rs1: FReg, format: IntFormat, rm: RoundingMode) u32 {
+    return fpToInt(0b1100000, rd, rs1, format, rm);
+}
+
+/// `fcvt.{w,wu,l,lu}.d rd, rs1, rm` (double float to integer).
+pub fn fcvt_int_d(rd: Reg, rs1: FReg, format: IntFormat, rm: RoundingMode) u32 {
+    return fpToInt(0b1100001, rd, rs1, format, rm);
+}
+
+/// `fcvt.s.{w,wu,l,lu} rd, rs1` (integer to single float, dynamic rounding).
+pub fn fcvt_s_int(rd: FReg, rs1: Reg, format: IntFormat) u32 {
+    return intToFp(0b1101000, rd, rs1, format);
+}
+
+/// `fcvt.d.{w,wu,l,lu} rd, rs1` (integer to double float, dynamic rounding).
+pub fn fcvt_d_int(rd: FReg, rs1: Reg, format: IntFormat) u32 {
+    return intToFp(0b1101001, rd, rs1, format);
+}
+
+fn fpToInt(funct7: u7, rd: Reg, rs1: FReg, format: IntFormat, rm: RoundingMode) u32 {
+    return @as(u32, 0b1010011) | (num(rd) << 7) | (@as(u32, @backingInt(rm)) << 12) | (fnum(rs1) << 15) |
+        (@as(u32, @backingInt(format)) << 20) | (@as(u32, funct7) << 25);
+}
+
+fn intToFp(funct7: u7, rd: FReg, rs1: Reg, format: IntFormat) u32 {
+    return @as(u32, 0b1010011) | (fnum(rd) << 7) | (@as(u32, @backingInt(RoundingMode.dyn)) << 12) | (num(rs1) << 15) |
+        (@as(u32, @backingInt(format)) << 20) | (@as(u32, funct7) << 25);
+}
+
+/// `fsqrt.s rd, rs1` (dynamic rounding).
+pub fn fsqrt_s(rd: FReg, rs1: FReg) u32 {
+    return fpRType(0b0101100, 0b111, rd, rs1, .f0);
+}
+
+/// `fsqrt.d rd, rs1` (dynamic rounding).
+pub fn fsqrt_d(rd: FReg, rs1: FReg) u32 {
+    return fpRType(0b0101101, 0b111, rd, rs1, .f0);
+}
+
+/// `fsgnj.s rd, rs1, rs2`: the magnitude of `rs1` with the sign of `rs2`.
+pub fn fsgnj_s(rd: FReg, rs1: FReg, rs2: FReg) u32 {
+    return fpRType(0b0010000, 0b000, rd, rs1, rs2);
+}
+
+/// `fsgnj.d rd, rs1, rs2`: the magnitude of `rs1` with the sign of `rs2`.
+pub fn fsgnj_d(rd: FReg, rs1: FReg, rs2: FReg) u32 {
+    return fpRType(0b0010001, 0b000, rd, rs1, rs2);
+}
+
 /// `fmv.s rd, rs` (single-precision register move, via `fsgnj.s rd, rs, rs`).
 pub fn fmv_s(rd: FReg, rs: FReg) u32 {
     return fpRType(0b0010000, 0b000, rd, rs, rs);
@@ -1990,6 +2057,37 @@ test "encodes int<->float conversions" {
     try std.testing.expectEqual(@as(u32, 0xc00110d3), fcvt_w_s(.x1, .f2)); // fcvt.w.s x1, f2
     try std.testing.expectEqual(@as(u32, 0xd20170d3), fcvt_d_w(.f1, .x2)); // fcvt.d.w f1, x2
     try std.testing.expectEqual(@as(u32, 0xc20110d3), fcvt_w_d(.x1, .f2)); // fcvt.w.d x1, f2
+}
+
+test "float sqrt, sign injection and every fcvt width match LLVM's assembler" {
+    try std.testing.expectEqual(@as(u32, 0x580170d3), fsqrt_s(.f1, .f2));
+    try std.testing.expectEqual(@as(u32, 0x5a0170d3), fsqrt_d(.f1, .f2));
+    try std.testing.expectEqual(@as(u32, 0x203100d3), fsgnj_s(.f1, .f2, .f3));
+    try std.testing.expectEqual(@as(u32, 0x223100d3), fsgnj_d(.f1, .f2, .f3));
+    try std.testing.expectEqual(fcvt_w_s(.x1, .f2), fcvt_int_s(.x1, .f2, .w, .rtz));
+    try std.testing.expectEqual(fcvt_w_d(.x1, .f2), fcvt_int_d(.x1, .f2, .w, .rtz));
+    try std.testing.expectEqual(@as(u32, 0xc01110d3), fcvt_int_s(.x1, .f2, .wu, .rtz));
+    try std.testing.expectEqual(@as(u32, 0xc02110d3), fcvt_int_s(.x1, .f2, .l, .rtz));
+    try std.testing.expectEqual(@as(u32, 0xc03110d3), fcvt_int_s(.x1, .f2, .lu, .rtz));
+    try std.testing.expectEqual(@as(u32, 0xc21110d3), fcvt_int_d(.x1, .f2, .wu, .rtz));
+    try std.testing.expectEqual(@as(u32, 0xc22110d3), fcvt_int_d(.x1, .f2, .l, .rtz));
+    try std.testing.expectEqual(@as(u32, 0xc23110d3), fcvt_int_d(.x1, .f2, .lu, .rtz));
+    try std.testing.expectEqual(@as(u32, 0xc02100d3), fcvt_int_s(.x1, .f2, .l, .rne));
+    try std.testing.expectEqual(@as(u32, 0xc02120d3), fcvt_int_s(.x1, .f2, .l, .rdn));
+    try std.testing.expectEqual(@as(u32, 0xc02130d3), fcvt_int_s(.x1, .f2, .l, .rup));
+    try std.testing.expectEqual(@as(u32, 0xc22100d3), fcvt_int_d(.x1, .f2, .l, .rne));
+    try std.testing.expectEqual(@as(u32, 0xc22120d3), fcvt_int_d(.x1, .f2, .l, .rdn));
+    try std.testing.expectEqual(@as(u32, 0xc22130d3), fcvt_int_d(.x1, .f2, .l, .rup));
+    try std.testing.expectEqual(fcvt_s_w(.f1, .x2), fcvt_s_int(.f1, .x2, .w));
+    try std.testing.expectEqual(fcvt_d_w(.f1, .x2), fcvt_d_int(.f1, .x2, .w));
+    try std.testing.expectEqual(@as(u32, 0xd01170d3), fcvt_s_int(.f1, .x2, .wu));
+    try std.testing.expectEqual(@as(u32, 0xd02170d3), fcvt_s_int(.f1, .x2, .l));
+    try std.testing.expectEqual(@as(u32, 0xd03170d3), fcvt_s_int(.f1, .x2, .lu));
+    // The assembler writes rm=rne for the exact fcvt.d.wu. This encoder writes rm=dyn, which
+    // the hardware ignores for an exact convert.
+    try std.testing.expectEqual(@as(u32, 0xd21100d3 | (0b111 << 12)), fcvt_d_int(.f1, .x2, .wu));
+    try std.testing.expectEqual(@as(u32, 0xd22170d3), fcvt_d_int(.f1, .x2, .l));
+    try std.testing.expectEqual(@as(u32, 0xd23170d3), fcvt_d_int(.f1, .x2, .lu));
 }
 
 test "encodes divu, rem, remu" {
