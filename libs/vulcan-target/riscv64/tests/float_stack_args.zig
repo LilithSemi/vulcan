@@ -378,7 +378,7 @@ test "a function with 12 f32 params compiles" {
     try std.testing.expect(compiled.code.len != 0);
 }
 
-fn buildVectorParam(allocator: std.mem.Allocator) !Function {
+fn buildVectorReturn(allocator: std.mem.Allocator) !Function {
     var func = Function.init(allocator);
     errdefer func.deinit();
     const f32_t = try func.types.intern(.{ .float = .f32 });
@@ -389,9 +389,9 @@ fn buildVectorParam(allocator: std.mem.Allocator) !Function {
     return func;
 }
 
-test "an unsupported vector param fails the compile without a leak or double free" {
+test "a vector return fails the compile without a leak or double free" {
     const allocator = std.testing.allocator;
-    var func = try buildVectorParam(allocator);
+    var func = try buildVectorReturn(allocator);
     defer func.deinit();
     try std.testing.expectError(error.Unsupported, isel.compileFunction(allocator, &func, .{}));
 
@@ -405,9 +405,28 @@ test "an unsupported vector param fails the compile without a leak or double fre
     try std.testing.expectError(error.Unsupported, object.writeModule(allocator, &module));
 }
 
-test "an unsupported vector param fails the compile under allocation failure at every point" {
-    var func = try buildVectorParam(std.testing.allocator);
+test "a vector return fails the compile under allocation failure at every point" {
+    var func = try buildVectorReturn(std.testing.allocator);
     defer func.deinit();
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, compileExpectUnsupported, .{&func});
+}
+
+/// A function with one <8 x f32> param. Only a 16-byte vector param has a calling convention here.
+fn buildWideVectorParam(allocator: std.mem.Allocator) !Function {
+    var func = Function.init(allocator);
+    errdefer func.deinit();
+    const f32_t = try func.types.intern(.{ .float = .f32 });
+    const v8 = try func.types.intern(.{ .vector = .{ .len = 8, .elem = f32_t } });
+    const block = try func.appendBlock();
+    _ = try func.appendBlockParam(block, v8);
+    func.setTerminator(block, .{ .ret = ir.function.Ret.none() });
+    return func;
+}
+
+test "an unsupported vector param fails the compile under allocation failure at every point" {
+    var func = try buildWideVectorParam(std.testing.allocator);
+    defer func.deinit();
+    try std.testing.expectError(error.Unsupported, isel.compileFunction(std.testing.allocator, &func, .{}));
     try std.testing.checkAllAllocationFailures(std.testing.allocator, compileExpectUnsupported, .{&func});
 }
 

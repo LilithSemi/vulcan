@@ -400,6 +400,10 @@ pub fn vmv_v_x(vd: VReg, rs1: Reg) u32 {
 pub fn vmv_x_s(rd: Reg, vs2: VReg) u32 {
     return 0b1010111 | (num(rd) << 7) | (0b010 << 12) | (vnum(vs2) << 20) | (@as(u32, 1) << 25) | (@as(u32, 0b010000) << 26);
 }
+/// `vslide1down.vx vd, vs2, rs1`: shift lanes down by one and put `rs1` in the last lane.
+pub fn vslide1down_vx(vd: VReg, vs2: VReg, rs1: Reg) u32 {
+    return opmvx(0b001111, vd, vs2, rs1);
+}
 
 /// `vluxei32.v vd, (rs1), vs2`: gather. Lane i loads from `rs1 + vs2[i]`, so an unrelated
 /// address per lane costs one instruction. `mop=01` selects indexed-unordered.
@@ -1960,6 +1964,7 @@ test "integer RVV encodings match LLVM's assembler" {
     try std.testing.expectEqual(@as(u32, 0x8a952457), vremu_vv(.v8, .v9, .v10));
     try std.testing.expectEqual(@as(u32, 0x06c66587), vluxei32(.v11, .x12, .v12));
     try std.testing.expectEqual(@as(u32, 0x06c666a7), vsuxei32(.v13, .x12, .v12));
+    try std.testing.expectEqual(@as(u32, 0x3e55e2d7), vslide1down_vx(.v5, .v5, .x11));
     // The two unit-stride forms already here, pinned by the same reference.
     try std.testing.expectEqual(@as(u32, 0x0206e707), vle32(.v14, .x13));
     try std.testing.expectEqual(@as(u32, 0x0206e7a7), vse32(.v15, .x13));

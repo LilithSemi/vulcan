@@ -124,9 +124,10 @@ const SplitAction = struct {
 /// et-soc VPU vector). The register index is stored raw and decoded to a `Reg`/`FReg`/`VReg` per class
 /// at emission. The shared allocator already orders these into a valid parallel-move sequence: it
 /// reads every source before it is overwritten, breaks cycles, and routes any slot-to-slot shuffle
-/// through the class scratch. So the emitter replays them op-by-op with no reordering.
+/// through the class scratch. So the emitter replays them op-by-op with no reordering. `d64` gives
+/// the slot width of a class-1 move: true for f64, false for f32 and f16 (held in 32 bits).
 const EdgeLoc = union(enum) { reg: u16, slot: u32 };
-const EdgeMove = struct { class: u8, src: EdgeLoc, dst: EdgeLoc };
+const EdgeMove = struct { class: u8, src: EdgeLoc, dst: EdgeLoc, d64: bool = false };
 
 /// The ordered move list on one control-flow edge `pred -> succ` (translated from `wimmer.EdgeMoves`).
 /// Keyed by the block pair so the `.jump` emission can find the moves for the edge it lowers.
@@ -168,6 +169,9 @@ const Allocation = struct {
     /// incoming stack-argument index (0 = the 9th arg). The selector loads it from
     /// the caller's frame at function entry.
     incoming_stack: std.AutoHashMapUnmanaged(Value, u32),
+    /// Entry vector parameters, each mapped to the integer argument index of its low half (see
+    /// `pairVectorArgIndex`). An index of 8 or more is a stack-argument index plus 8.
+    vector_args: std.AutoHashMapUnmanaged(Value, u32) = .empty,
     /// Split integer values only. Maps each value to its segment list, ascending by `from`. Empty
     /// means no value was split, so `intLocationAt` falls back to `int`/`int_spill` and emission
     /// stays byte-identical to before splitting.
@@ -215,6 +219,7 @@ const Allocation = struct {
         self.float_spill.deinit(allocator);
         self.quad_spill.deinit(allocator);
         self.incoming_stack.deinit(allocator);
+        self.vector_args.deinit(allocator);
         var seg_it = self.segments.valueIterator();
         while (seg_it.next()) |segs| allocator.free(segs.*);
         self.segments.deinit(allocator);
@@ -368,6 +373,28 @@ fn incomingStackOffset(frame_size: i12, index: u32) Error!i12 {
     const off = @as(i32, frame_size) + @as(i32, @intCast(index)) * 8;
     if (off > std.math.maxInt(i12)) return error.Unsupported;
     return @intCast(off);
+}
+
+/// Whether `ty` is a vector that an entry parameter can have: four 32-bit lanes, 16 bytes. The C
+/// ABI of Zig and LLVM for lp64d passes it as a 2xXLEN integer, lanes 0 and 1 in the low half.
+fn isPairVector(func: *const Function, ty: ir.types.Type) bool {
+    const v = switch (func.types.type_kind(ty)) {
+        .vector => |v| v,
+        else => return false,
+    };
+    if (v.len != 4) return false;
+    return switch (func.types.type_kind(v.elem)) {
+        .float => |f| f == .f32,
+        .int => |i| i.bits == 32,
+        else => false,
+    };
+}
+
+/// The integer argument index of the low half of a 2xXLEN argument, given the next free index.
+/// The halves take two a-registers, or a7 and the first stack slot. An argument fully on the stack
+/// starts at a 16-byte aligned slot.
+fn pairVectorArgIndex(next: usize) usize {
+    return if (next >= 8) std.mem.alignForward(usize, next, 2) else next;
 }
 
 fn isFloat(func: *const Function, ty: ir.types.Type) bool {
@@ -2702,8 +2729,8 @@ fn regDescription(allocator: std.mem.Allocator, func: *const Function, vpu: bool
     classes[4] = .{ .name = "quad", .allocatable = quad_alloc, .callee_saved = quad_cs, .slot_bytes = 16 };
 
     // --- Entry params: the first 8 int params pin a0..a7 (x10..x17), the first 8 float params pin
-    // fa0..fa7 (f10..f17). A vector entry param has no ABI register (riscv64 rejects it downstream),
-    // so it is not pre-colored. A float param after the 8th uses the integer convention (see
+    // fa0..fa7 (f10..f17). A vector entry param arrives in two integer argument slots (see
+    // `isPairVector`), so it is not pre-colored. A float param after the 8th uses the integer convention (see
     // `incomingStackOffset`): a float in an a-register pins that register in class 0, so no int
     // value takes it at entry. Stack params are left to the translation. ---
     var ef: std.ArrayList(wimmer.FixedAssign) = .empty;
@@ -2713,7 +2740,10 @@ fn regDescription(allocator: std.mem.Allocator, func: *const Function, vpu: bool
         var float_idx: usize = 0;
         for (func.blockParams(@fromBackingInt(@intCast(0)))) |p| {
             const ty = func.valueType(p);
-            if (isVector(func, ty)) continue; // no ABI vector register, not pre-colored
+            if (isVector(func, ty)) {
+                int_idx = pairVectorArgIndex(int_idx) + 2;
+                continue;
+            }
             // An f128 param arrives in an INTEGER a-register PAIR (2xXLEN), not one register and not an
             // FP register, so it is not pre-colored (class 4 has no register). It still consumes two
             // integer arg registers, so advance `int_idx` by two to keep a following int param's ABI
@@ -2851,7 +2881,7 @@ fn regDescription(allocator: std.mem.Allocator, func: *const Function, vpu: bool
 // `wimmer.Allocation` into this backend's own `Allocation` and drive the existing
 // `emitFromAllocation`. It covers all four classes: int, scalar-float, RVV vector (0/1/2) and the
 // et-soc VPU vector class (3). Anything not faithfully translatable (an f16 function, a
-// wrong-width vector, a split/spilled entry param, a same-position action hazard, an if-edge move)
+// wrong-width vector, a split/spilled entry param, a same-position action hazard, an if-edge move it cannot host)
 // bails with `error.Unsupported`, never a silent miscompile. The default `compileFunction` path is
 // untouched.
 // ===========================================================================
@@ -2980,14 +3010,39 @@ fn blockHasIf(func: *const Function, block: Block) bool {
     return false;
 }
 
-/// Whether any translated edge move sits on an edge whose predecessor ends in an `if`. The riscv64
-/// `.@"if"` emission only branches (it never realizes a move), and `splitCriticalEdges` splits only
-/// critical edges, so a surviving non-critical if-edge move would be silently dropped. Bail on it.
+/// Whether an edge move sits on an if-edge that the emission cannot host. The `.@"if"` emission only
+/// branches, so `emitFromAllocation` puts the moves of an if-edge at the head of its successor. That
+/// is correct only when the edge is the one way into the successor and the successor is not the
+/// entry block. An edge with block arguments always lands on a jump (see `splitCriticalEdges`), so
+/// only resolution moves of live-through values get here.
 fn edgeMoveOnIfEdge(func: *const Function, alloc: *const Allocation) bool {
     for (alloc.edge_moves) |set| {
-        if (set.moves.len != 0 and blockHasIf(func, set.pred)) return true;
+        if (set.moves.len == 0 or !blockHasIf(func, set.pred)) continue;
+        if (@backingInt(set.succ) == 0 or incomingEdgeCount(func, set.succ) != 1) return true;
     }
     return false;
+}
+
+/// The number of control-flow edges into `block`, from `if` instructions and jump terminators.
+fn incomingEdgeCount(func: *const Function, block: Block) usize {
+    var count: usize = 0;
+    for (0..func.blockCount()) |bi| {
+        const pred: Block = @fromBackingInt(@intCast(bi));
+        for (func.blockInsts(pred)) |inst| switch (func.opcode(inst)) {
+            .@"if" => |cf| {
+                if (cf.then.target == block) count += 1;
+                if (cf.@"else".target == block) count += 1;
+            },
+            else => {},
+        };
+        if (func.terminator(pred)) |term| switch (term) {
+            .jump => |j| if (j.target == block) {
+                count += 1;
+            },
+            .ret => {},
+        };
+    }
+    return count;
 }
 
 /// Translate a finished shared `wimmer.Allocation` into this backend's `Allocation` so the existing
@@ -3063,8 +3118,9 @@ fn translateAllocation(allocator: std.mem.Allocator, func: *const Function, vpu:
         }
     }
 
-    // riscv64 has no ABI vector register (a vector param would need to arrive on the stack, unmodeled
-    // here), so reject a vector entry param up front. A 9th+ int param arrives on the stack (the
+    // riscv64 has no ABI vector register. A 16-byte RVV vector param arrives as a 2xXLEN integer
+    // (see `isPairVector`) and the entry-param setup loads it. Any other vector param, a VPU vector
+    // param and a vector param of a variadic function are rejected. A 9th+ int param arrives on the stack (the
     // caller's outgoing-argument area) and is modeled: it is recorded in `incoming_stack` below and
     // `emitFromAllocation`'s entry-param loop loads it from that area, restoring the native path's
     // stack-parameter support. A 9th or later float param takes the next a-register or stack slot
@@ -3076,7 +3132,10 @@ fn translateAllocation(allocator: std.mem.Allocator, func: *const Function, vpu:
         var float_idx: usize = 0;
         for (func.blockParams(@fromBackingInt(@intCast(0)))) |p| {
             const ty = func.valueType(p);
-            if (isVector(func, ty)) return error.Unsupported; // no ABI vector register (riscv64 rejects it too)
+            if (isVector(func, ty)) {
+                if (vpu or func.is_variadic or !isPairVector(func, ty)) return error.Unsupported;
+                continue;
+            }
             if (isQuad(func, ty) or !isFloat(func, ty)) continue;
             // Match the entry-param pin in `riscv64RegDescription`: in vpu mode fa6/fa7 (f16/f17)
             // lie in the VPU vector partition, so a 7th/8th float param there would alias a class-3
@@ -3231,10 +3290,9 @@ fn translateAllocation(allocator: std.mem.Allocator, func: *const Function, vpu:
     }
 
     // Control-flow-edge moves: translate each ordered `wimmer.Move` into this backend's `EdgeMove`,
-    // keyed by (pred, succ). A scalar-float edge move that touches a slot is rejected: the width the
-    // slot was written with is unknown here (the `Move` carries no value), so an 8-byte round trip
-    // could mismatch a 4-byte f32 store and read a non-NaN-boxed value. Register-to-register float
-    // moves are safe (fmv.d copies the whole 64-bit register). A class-2 (RVV vector) or class-3
+    // keyed by (pred, succ). A scalar-float move that touches a slot uses the width of the value it
+    // carries, the same width the spill and reload actions use for that value. So an f32 slot holds
+    // four bytes and `flw` gives back a NaN-boxed value. A class-2 (RVV vector) or class-3
     // (et-soc VPU vector) edge move IS supported, slots included: every such vector this path allows is
     // a fixed width (16-byte <4 x f32> gated by `isRvvWidth`, 32-byte <8 x f32> gated by `isVpuWidth`),
     // so a load/store round trip through its slot always moves exactly the whole vector, no ambiguity.
@@ -3247,12 +3305,16 @@ fn translateAllocation(allocator: std.mem.Allocator, func: *const Function, vpu:
         const moves = try allocator.alloc(EdgeMove, wem.moves.len);
         errdefer allocator.free(moves);
         for (wem.moves, 0..) |wm, i| {
-            if (wm.class == 1 and (wm.src == .slot or wm.dst == .slot)) return error.Unsupported;
             // A class-4 (f128) edge move would be a 16-byte block-param shuffle (an f128 block param on
             // a control-flow edge). `emitOneEdgeMove` has no class-4 arm, so reject it rather than mis-
             // emit. softfp never produces an f128 block param, so this is defensive.
             if (wm.class == 4) return error.Unsupported;
-            moves[i] = .{ .class = @intCast(wm.class), .src = edgeLocFromWimmer(wm.src), .dst = edgeLocFromWimmer(wm.dst) };
+            moves[i] = .{
+                .class = @intCast(wm.class),
+                .src = edgeLocFromWimmer(wm.src),
+                .dst = edgeLocFromWimmer(wm.dst),
+                .d64 = wm.class == 1 and is64Float(func, func.valueType(wm.value)),
+            };
         }
         try edge_sets.append(allocator, .{ .pred = wem.pred, .succ = wem.succ, .moves = moves });
     }
@@ -3264,7 +3326,8 @@ fn translateAllocation(allocator: std.mem.Allocator, func: *const Function, vpu:
     // register (there is none for the 9th onward). This restores the native path's stack-parameter
     // support (a 10-argument callee, `tests/cases.zig`). The load handles every placement: a register
     // home, a split, or a spill slot. A float stack param is recorded too. A float after the 8th takes
-    // an integer slot, so it advances `int_idx`.
+    // an integer slot, so it advances `int_idx`. A vector param records the index of its low half in
+    // `vector_args`.
     if (func.blockCount() != 0) {
         var int_idx: usize = 0;
         var float_idx: usize = 0;
@@ -3277,7 +3340,12 @@ fn translateAllocation(allocator: std.mem.Allocator, func: *const Function, vpu:
                 int_idx += 2;
                 continue;
             }
-            if (isVector(func, ty)) continue;
+            if (isVector(func, ty)) {
+                const low = pairVectorArgIndex(int_idx);
+                try alloc.vector_args.put(allocator, p, @intCast(low));
+                int_idx = low + 2;
+                continue;
+            }
             if (isFloat(func, ty)) {
                 float_idx += 1;
                 if (float_idx <= 8) continue;
@@ -3388,21 +3456,20 @@ test "shared edge copies preserve the registers used by the branch" {
 /// The shared allocator resolved the parallel move (sources read before overwrite, cycles broken and
 /// any slot<->slot shuffle routed through the class scratch), so each move is a primitive reg/slot op.
 fn emitEdgeMoves(allocator: std.mem.Allocator, code: *std.ArrayList(u32), alloc: *const Allocation, spill_base: u32, float_spill_base: u32, vspill_base: u32, vpu_vspill_base: u32, vpu_pack_base: u32, pred: Block, succ: Block) std.mem.Allocator.Error!void {
-    _ = float_spill_base; // float slot edge moves are rejected in translation, so only int slots exist
     const set = findEdgeMoves(alloc, pred, succ) orelse return;
-    for (set.moves) |m| try emitOneEdgeMove(allocator, code, spill_base, vspill_base, vpu_vspill_base, vpu_pack_base, m);
+    for (set.moves) |m| try emitOneEdgeMove(allocator, code, spill_base, float_spill_base, vspill_base, vpu_vspill_base, vpu_pack_base, m);
 }
 
 /// Emit one ordered edge move. Class 0 (int): reg->reg `mv`, reg->slot `sd`, slot->reg `ld` (8-byte
 /// slots). Class 1 (float): reg->reg `fmv.d` (a whole 64-bit copy, correct for both f32 NaN-box and
-/// f64). A slot-resident float move never reaches here (the translation rejects it). Class 2 (RVV
+/// f64), reg->slot `fsw`/`fsd` and slot->reg `flw`/`fld` by `m.d64` (8-byte slots). Class 2 (RVV
 /// vector): reg->reg `vmv.v.v`, reg->slot `vse32`, slot->reg `vle32` (16-byte slots, the fixed
 /// <4 x f32> width), the slot address computed into `spill_scratch1`. Class 3 (et-soc VPU vector):
 /// reg->reg a `vpu_pack_base` round trip (no packed move op), reg->slot `fsw.ps`, slot->reg `flw.ps`
 /// (32-byte slots, the fixed <8 x f32> width, addressed by the op's own displacement off `sp`). A
 /// slot->slot op never appears (the shared ordering expanded it through the class scratch), so it is
 /// unreachable.
-fn emitOneEdgeMove(allocator: std.mem.Allocator, code: *std.ArrayList(u32), spill_base: u32, vspill_base: u32, vpu_vspill_base: u32, vpu_pack_base: u32, m: EdgeMove) std.mem.Allocator.Error!void {
+fn emitOneEdgeMove(allocator: std.mem.Allocator, code: *std.ArrayList(u32), spill_base: u32, float_spill_base: u32, vspill_base: u32, vpu_vspill_base: u32, vpu_pack_base: u32, m: EdgeMove) std.mem.Allocator.Error!void {
     switch (m.class) {
         0 => switch (m.src) {
             .reg => |si| {
@@ -3431,10 +3498,20 @@ fn emitOneEdgeMove(allocator: std.mem.Allocator, code: *std.ArrayList(u32), spil
                         const dr: FReg = @fromBackingInt(@intCast(@as(u5, @intCast(di))));
                         if (sr != dr) try code.append(allocator, encode.fmv_d(dr, sr));
                     },
-                    .slot => unreachable, // a slot-resident float edge move is rejected in translation
+                    .slot => |ds| {
+                        const off: i12 = @intCast(float_spill_base + ds * 8);
+                        try code.append(allocator, if (m.d64) encode.fsd(sr, .x2, off) else encode.fsw(sr, .x2, off));
+                    },
                 }
             },
-            .slot => unreachable, // ditto
+            .slot => |ss| switch (m.dst) {
+                .reg => |di| {
+                    const dr: FReg = @fromBackingInt(@intCast(@as(u5, @intCast(di))));
+                    const off: i12 = @intCast(float_spill_base + ss * 8);
+                    try code.append(allocator, if (m.d64) encode.fld(dr, .x2, off) else encode.flw(dr, .x2, off));
+                },
+                .slot => unreachable, // slot->slot was expanded through the class scratch
+            },
         },
         2 => switch (m.src) {
             .reg => |si| {
@@ -3494,8 +3571,8 @@ fn emitOneEdgeMove(allocator: std.mem.Allocator, code: *std.ArrayList(u32), spil
 /// `riscv64RegDescription`'s f16 scratch-shrunk pool keeps x28..x31 out of both class 0's allocatable
 /// set and its per-call clobber list, so the software convert routines' unconditional clobber of those
 /// four registers can never collide with a live value. A vector of a width other than the fixed
-/// 4-lane RVV group or 8-lane VPU width, a (VPU or RVV) vector entry param (no ABI vector register), a
-/// same-position action hazard, an unreachable block, or an if-edge move all bail `error.Unsupported`
+/// 4-lane RVV group or 8-lane VPU width, a VPU or non-16-byte vector entry param, a
+/// same-position action hazard, an unreachable block, or an if-edge move with no single-entry successor all bail `error.Unsupported`
 /// (never a silent miscompile). `vpu` selects the et-soc VPU register model (class 3, narrowed
 /// scalar-float pool) over the RVV one (class 2). Splits critical edges up front (mutating `func`, so
 /// a differential caller keeps a separate reference), then runs the shared scan and translates its
@@ -3544,8 +3621,7 @@ pub fn compileFunctionWimmerRiscv(allocator: std.mem.Allocator, func: *Function,
     var alloc = try translateAllocation(allocator, func, vpu, &walloc);
     defer alloc.deinit(allocator);
 
-    // An edge move on an if-edge cannot be realized by the `.@"if"` emission (it only branches), so
-    // reject rather than drop it. Register phis land on jump edges, which the `.jump` path replays.
+    // The moves of an if-edge go at the head of its successor. Reject an edge where that is wrong.
     if (edgeMoveOnIfEdge(func, &alloc)) return error.Unsupported;
 
     const caps: ModelCaps = .{ .vpu = vpu };
@@ -4067,6 +4143,30 @@ fn hasCalls(func: *const Function) bool {
     return false;
 }
 
+/// Whether a call argument, a call result or a returned value of `func` is a vector. This backend
+/// does not lower the lp64d convention for those, so the compile fails closed.
+fn movesVectorThroughCallOrRet(func: *const Function) bool {
+    for (0..func.blockCount()) |bi| {
+        const block: Block = @fromBackingInt(@intCast(bi));
+        for (func.blockInsts(block)) |inst| {
+            const args = switch (func.opcode(inst)) {
+                .call => |cl| func.valueList(cl.args),
+                .call_indirect => |cl| func.valueList(cl.args),
+                else => continue,
+            };
+            for (args) |a| if (isVector(func, func.valueType(a))) return true;
+            if (func.instResult(inst)) |r| if (isVector(func, func.valueType(r))) return true;
+        }
+        if (func.terminator(block)) |term| switch (term) {
+            .ret => |rv| for (rv.values[0..rv.count]) |v| {
+                if (isVector(func, func.valueType(v))) return true;
+            },
+            else => {},
+        };
+    }
+    return false;
+}
+
 fn compileFunctionInternal(allocator: std.mem.Allocator, func: *const Function, caps: ModelCaps, spill_evidence: ?*LowFloatSpillEvidence) Error!Compiled {
     // f16 lowering has two modes (see `ModelCaps.zfh`). Software emulation (no Zfh, the default):
     // an f16 is held as its f32 widening in a float register and every boundary rounds via the
@@ -4084,6 +4184,7 @@ fn compileFunctionInternal(allocator: std.mem.Allocator, func: *const Function, 
     // raw-vector path and miscompile the half lanes, so reject that composite case cleanly.
     if (ir.function.functionUsesCompositeF16(func)) return error.Unsupported;
     if (func.blockCount() == 0) return error.Unsupported;
+    if (movesVectorThroughCallOrRet(func)) return error.Unsupported;
 
     // Production register allocator: the shared Wimmer-Franz linear-scan-on-SSA allocator. There is
     // no fallback to the retired native linear scan
@@ -4181,8 +4282,7 @@ fn compileFunctionInternal(allocator: std.mem.Allocator, func: *const Function, 
 
     if (spill_evidence) |evidence| collectLowFloatSpillEvidence(&work, &alloc, evidence);
 
-    // An edge move on an if-edge cannot be realized by the `.@"if"` emission (it only branches), so
-    // reject rather than drop it. Register phis land on jump edges, which the `.jump` path replays.
+    // The moves of an if-edge go at the head of its successor. Reject an edge where that is wrong.
     if (edgeMoveOnIfEdge(&work, &alloc)) return error.Unsupported;
 
     var compiled = try emitFromAllocation(allocator, &work, caps, uses_f16, reachable, &alloc, &fold);
@@ -4515,6 +4615,46 @@ fn emitFromAllocation(allocator: std.mem.Allocator, func: *const Function, caps:
         }
     }
 
+    // Vector params first: they read a-registers that the moves below can write. The two halves go
+    // straight into a 16-byte slot, or into a vector register with SEW=64 (the preamble below sets
+    // the 4-lane f32 group again).
+    var vector_param_sew64 = false;
+    if (func.blockCount() != 0) {
+        for (func.blockParams(@fromBackingInt(@intCast(0)))) |p| {
+            const low = alloc.vector_args.get(p) orelse continue;
+            const first: VectorLoc = if (alloc.vector_segments.get(p)) |segs|
+                segs[0].loc
+            else if (alloc.vector.get(p)) |r|
+                .{ .reg = r }
+            else if (alloc.vector_spill.get(p)) |s|
+                .{ .slot = s }
+            else
+                continue;
+            var halves: [2]Reg = undefined;
+            for (&halves, [2]Reg{ spill_scratch0, spill_scratch1 }, 0..) |*half, scratch, h| {
+                const idx = low + h;
+                if (idx < 8) {
+                    half.* = argReg(idx);
+                } else {
+                    try code.append(allocator, encode.ld(scratch, .x2, try incomingStackOffset(frame_size, @intCast(idx - 8))));
+                    half.* = scratch;
+                }
+            }
+            switch (first) {
+                .reg => |r| {
+                    if (!vector_param_sew64) try code.append(allocator, encode.vsetivli(.x0, 2, 0xD8));
+                    vector_param_sew64 = true;
+                    try code.append(allocator, encode.vmv_v_x(r, halves[0]));
+                    try code.append(allocator, encode.vslide1down_vx(r, r, halves[1]));
+                },
+                .slot => |s| {
+                    try code.append(allocator, encode.sd(halves[0], .x2, @intCast(vspill_base + s * 16)));
+                    try code.append(allocator, encode.sd(halves[1], .x2, @intCast(vspill_base + s * 16 + 8)));
+                },
+            }
+        }
+    }
+
     // Move any entry parameter homed to a non-argument register (because it
     // outlives a call) out of its incoming argument register. Load stack
     // parameters from the caller's outgoing-argument area.
@@ -4533,6 +4673,10 @@ fn emitFromAllocation(allocator: std.mem.Allocator, func: *const Function, caps:
         var ia: usize = 0;
         var fa: usize = 0;
         for (func.blockParams(@fromBackingInt(@intCast(0)))) |p| {
+            if (alloc.vector_args.get(p)) |low| {
+                ia = low + 2;
+                continue;
+            }
             if (isQuad(func, func.valueType(p))) {
                 // An f128 param arrives in an integer a-register PAIR (2xXLEN): the low 64 bits in
                 // argReg(ia), the high 64 in argReg(ia+1). Store both into the param's 16-byte class-4
@@ -4653,7 +4797,7 @@ fn emitFromAllocation(allocator: std.mem.Allocator, func: *const Function, caps:
     // hold vectors only in slots or split segments with `vector.count()` zero, yet still emit vle32/
     // vse32 that need VL set - so fire the preamble on those signals too, gated on `edge_move_driven`
     // (the Wimmer-only flag, always false on the default path) to keep default emission byte-identical.
-    if (!vpu and (alloc.vector.count() != 0 or
+    if (!vpu and (alloc.vector.count() != 0 or vector_param_sew64 or
         (alloc.edge_move_driven and (alloc.vector_spill_count != 0 or alloc.vector_segments.count() != 0))))
         try code.append(allocator, encode.vsetivli(.x0, 4, 0xD0));
     // et-soc VPU mask preamble: VPU arithmetic is predicated by an M0..M7 mask register bank
@@ -4723,6 +4867,12 @@ fn emitFromAllocation(allocator: std.mem.Allocator, func: *const Function, caps:
             while (pad > 0) : (pad -= 1) try code.append(allocator, encode.nop());
         }
         block_start[bi] = code.items.len;
+
+        // The moves of the one if-edge into this block (see `edgeMoveOnIfEdge`).
+        if (alloc.edge_move_driven) for (alloc.edge_moves) |set| {
+            if (set.succ != block or !blockHasIf(func, set.pred)) continue;
+            for (set.moves) |m| try emitOneEdgeMove(allocator, &code, spill_base, float_spill_base, vspill_base, vpu_vspill_base, vpu_pack_base, m);
+        };
 
         // A structured `if` is the block's exit. The trailing terminator is dead.
         var exited = false;
