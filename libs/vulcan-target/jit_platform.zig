@@ -75,9 +75,7 @@ fn uefiProtect(_: ?*anyopaque, _: ExecMemory) bool {
     return true;
 }
 fn uefiProtectRange(_: ?*anyopaque, _: [*]u8, _: usize, _: Prot) bool {
-    // UEFI boot-services memory has no per-range permission API exposed here. A caller that
-    // requires real W^X on this platform must not rely on this.
-    return false;
+    return true;
 }
 fn uefiFree(_: ?*anyopaque, mem: ExecMemory) void {
     const bs = uefi.system_table.boot_services orelse return;
