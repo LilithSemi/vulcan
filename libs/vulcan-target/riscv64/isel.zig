@@ -367,6 +367,39 @@ fn isF32x4(func: *const Function, ty: ir.types.Type) bool {
     };
 }
 
+/// Whether `ty` is a 4-lane vector of 32-bit lanes, f32 or a 32-bit integer.
+fn isLane32x4(func: *const Function, ty: ir.types.Type) bool {
+    return switch (func.types.type_kind(ty)) {
+        .vector => |v| v.len == 4 and switch (func.types.type_kind(v.elem)) {
+            .float => |k| k == .f32,
+            .int => |i| i.bits == 32,
+            else => false,
+        },
+        else => false,
+    };
+}
+
+/// The RVV compare that writes `lhs op rhs` into the mask in v0. The vector-vector forms have no
+/// greater-than, so `gt` and `ge` swap the operands.
+fn vectorCompare(op: ir.function.CmpOp, float_lanes: bool, unsigned: bool, lhs: VReg, rhs: VReg) u32 {
+    const a, const b = switch (op) {
+        .gt, .ge => .{ rhs, lhs },
+        else => .{ lhs, rhs },
+    };
+    if (float_lanes) return switch (op) {
+        .eq => encode.vmfeq_vv(.v0, a, b),
+        .ne => encode.vmfne_vv(.v0, a, b),
+        .lt, .gt => encode.vmflt_vv(.v0, a, b),
+        .le, .ge => encode.vmfle_vv(.v0, a, b),
+    };
+    return switch (op) {
+        .eq => encode.vmseq_vv(.v0, a, b),
+        .ne => encode.vmsne_vv(.v0, a, b),
+        .lt, .gt => if (unsigned) encode.vmsltu_vv(.v0, a, b) else encode.vmslt_vv(.v0, a, b),
+        .le, .ge => if (unsigned) encode.vmsleu_vv(.v0, a, b) else encode.vmsle_vv(.v0, a, b),
+    };
+}
+
 /// Float argument register `i`: fa0 = f10, fa1 = f11, ...
 fn fargReg(i: usize) FReg {
     return @fromBackingInt(@intCast(@as(u5, @intCast(10 + i))));
@@ -5534,6 +5567,28 @@ fn emitFrame(allocator: std.mem.Allocator, func: *const Function, caps: ModelCap
                 },
                 .select => |sel| {
                     const sel_ty = func.valueType(sel.then);
+                    if (isVector(func, sel_ty)) {
+                        // A vector condition is a compare result, all-ones or all-zeros per lane.
+                        // A scalar condition picks the whole vector.
+                        if (vpu or !isLane32x4(func, sel_ty)) return error.Unsupported;
+                        const cond_ty = func.valueType(sel.cond);
+                        if (isVector(func, cond_ty)) {
+                            if (!isLane32x4(func, cond_ty)) return error.Unsupported;
+                            const c = try reloadVector(allocator, &code, alloc, vspill_base, sel.cond, inst_pos, vector_scratch, spill_scratch1);
+                            try code.append(allocator, encode.vmsne_vx(.v0, c, .x0));
+                        } else {
+                            const c = try reloadInt(allocator, &code, alloc, spill_base, sel.cond, inst_pos, spill_scratch0);
+                            try code.append(allocator, encode.vmv_v_x(vector_scratch, c));
+                            try code.append(allocator, encode.vmsne_vx(.v0, vector_scratch, .x0));
+                        }
+                        const then = try reloadVector(allocator, &code, alloc, vspill_base, sel.then, inst_pos, vec_op0, spill_scratch1);
+                        const @"else" = try reloadVector(allocator, &code, alloc, vspill_base, sel.@"else", inst_pos, vec_op1, spill_scratch1);
+                        const result = func.instResult(inst).?;
+                        const rd = dstVector(alloc, result, inst_pos, vec_work);
+                        try code.append(allocator, encode.vmerge_vvm(rd, @"else", then));
+                        try storeVector(allocator, &code, alloc, vspill_base, result, inst_pos, rd, spill_scratch1);
+                        continue;
+                    }
                     if (isFloat(func, sel_ty)) {
                         if (isQuad(func, sel_ty) or isHalf(func, sel_ty)) return error.Unsupported;
                         try emitSpillSafeFloatSelect(
@@ -5973,6 +6028,21 @@ fn emitFrame(allocator: std.mem.Allocator, func: *const Function, caps: ModelCap
                     // materialization entirely. The `.@"if"` case re-checks the same
                     // predicate and emits the native compare-and-branch on these operands,
                     // so the comparison is emitted exactly once.
+                } else if (isVector(func, func.valueType(cmp.lhs))) {
+                    // As on aarch64, a vector compare gives all-ones or all-zeros per lane.
+                    const result = func.instResult(inst).?;
+                    const lhs_ty = func.valueType(cmp.lhs);
+                    if (vpu or !isLane32x4(func, lhs_ty) or !isLane32x4(func, func.valueType(result))) return error.Unsupported;
+                    const float_lanes = isF32x4(func, lhs_ty);
+                    const unsigned = !float_lanes and isUnsignedIntVector(func, lhs_ty);
+                    const rl = try reloadVector(allocator, &code, alloc, vspill_base, cmp.lhs, inst_pos, vec_op0, spill_scratch1);
+                    const rr = try reloadVector(allocator, &code, alloc, vspill_base, cmp.rhs, inst_pos, vec_op1, spill_scratch1);
+                    try code.append(allocator, vectorCompare(cmp.op, float_lanes, unsigned, rl, rr));
+                    const rd = dstVector(alloc, result, inst_pos, vec_work);
+                    try code.append(allocator, encode.vmv_v_x(rd, .x0));
+                    try code.append(allocator, encode.addi(scratch_reg, .x0, -1));
+                    try code.append(allocator, encode.vmerge_vxm(rd, rd, scratch_reg));
+                    try storeVector(allocator, &code, alloc, vspill_base, result, inst_pos, rd, spill_scratch1);
                 } else if (isFloat(func, func.valueType(cmp.lhs))) {
                     // f128 has no `feq`/`flt`/`fle`: the softfp pass rewrites an f128 compare to a
                     // `__*tf2` libcall plus an integer compare-against-zero before isel, so a real f128
@@ -6302,7 +6372,8 @@ fn emitFrame(allocator: std.mem.Allocator, func: *const Function, caps: ModelCap
                         // Pack four scalar floats into a <4 x f32>. Seed lane 0 with the
                         // last field, then slide up inserting the earlier ones. The
                         // slide's vd must not overlap vs2, so alternate result and scratch.
-                        if (fields.len != 4) return error.Unsupported;
+                        // Only float lanes have a pack sequence here.
+                        if (fields.len != 4 or isIntVector(func, func.valueType(result))) return error.Unsupported;
                         const rd = dstVector(alloc, result, inst_pos, vec_work); // vec_work if the result is spilled
                         // Each field feeds exactly one slide instruction and the four uses are
                         // sequential (never simultaneously live), so a spilled field reloads into a
@@ -6352,6 +6423,7 @@ fn emitFrame(allocator: std.mem.Allocator, func: *const Function, caps: ModelCap
                             try storeFloat(allocator, &code, alloc, float_spill_base, result, inst_pos, d, rd);
                         }
                     } else {
+                        if (isIntVector(func, func.valueType(ex.aggregate))) return error.Unsupported;
                         // Extract a lane to a scalar float. Lane 0 is a direct vfmv.f.s.
                         // a higher lane slides down to lane 0 first.
                         const result = func.instResult(inst).?;

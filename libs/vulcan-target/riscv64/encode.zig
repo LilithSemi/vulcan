@@ -533,6 +533,11 @@ pub fn vmslt_vx(vd: VReg, vs2: VReg, rs1: Reg) u32 {
 pub fn vmsle_vx(vd: VReg, vs2: VReg, rs1: Reg) u32 {
     return opivx(0b011101, vd, vs2, rs1);
 }
+/// `vmsne.vx vd, vs2, rs1`: per-lane inequality against a scalar. With `x0` it turns a vector of
+/// all-ones or all-zeros lanes into a mask.
+pub fn vmsne_vx(vd: VReg, vs2: VReg, rs1: Reg) u32 {
+    return opivx(0b011001, vd, vs2, rs1);
+}
 pub fn vmsgt_vx(vd: VReg, vs2: VReg, rs1: Reg) u32 {
     return opivx(0b011111, vd, vs2, rs1);
 }
@@ -2681,4 +2686,15 @@ test "the RVV square root, sign injection, masked converts and frm writes match 
     try std.testing.expectEqual(@as(u32, 0x6bf34057), vmsltu_vx(.v0, .v31, .x6));
     try std.testing.expectEqual(@as(u32, 0x00215373), fsrmi(.x6, .rdn));
     try std.testing.expectEqual(@as(u32, 0x00231073), fsrm(.x6));
+}
+
+test "the RVV compare, merge and broadcast forms of a vector select match LLVM's assembler" {
+    // Reference words from `llvm-mc -triple=riscv64 -mattr=+v,+f -show-encoding`.
+    try std.testing.expectEqual(@as(u32, 0x67f04057), vmsne_vx(.v0, .v31, .x0));
+    try std.testing.expectEqual(@as(u32, 0x5e034fd7), vmv_v_x(.v31, .x6));
+    try std.testing.expectEqual(@as(u32, 0x5de34f57), vmerge_vxm(.v30, .v30, .x6));
+    try std.testing.expectEqual(@as(u32, 0x5dde0f57), vmerge_vvm(.v30, .v29, .v28));
+    try std.testing.expectEqual(@as(u32, 0x67de1057), vmfle_vv(.v0, .v29, .v28));
+    try std.testing.expectEqual(@as(u32, 0x6fce8057), vmslt_vv(.v0, .v28, .v29));
+    try std.testing.expectEqual(@as(u32, 0x6bde0057), vmsltu_vv(.v0, .v29, .v28));
 }

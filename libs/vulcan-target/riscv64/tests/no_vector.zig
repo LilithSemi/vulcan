@@ -291,7 +291,7 @@ test "no vector: vector block params on a jump edge" {
 }
 
 test "no vector: a vector select" {
-    try expectRejected(.select);
+    try checkVectorShape(.select);
 }
 
 test "no vector: vectors on emits RVV words for a vector function" {
