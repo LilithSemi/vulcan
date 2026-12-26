@@ -444,7 +444,30 @@ fn compileExpectUnsupported(allocator: std.mem.Allocator, func: *Function) !void
 test "a function with 12 f32 params compiles under allocation failure at every point" {
     var func = try buildFold(std.testing.allocator, &twelve_f32);
     defer func.deinit();
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, compileAndFree, .{&func});
+    try checkEveryFailure(std.testing.allocator, &func);
+}
+
+/// Like `std.testing.checkAllAllocationFailures`, and it prints what went wrong.
+fn checkEveryFailure(backing: std.mem.Allocator, func: *Function) !void {
+    var counting = std.testing.FailingAllocator.init(backing, .{ .resize_fail_index = 0 });
+    try compileAndFree(counting.allocator(), func);
+    const needed = counting.alloc_index;
+    for (0..needed) |fail_index| {
+        var failing = std.testing.FailingAllocator.init(backing, .{ .fail_index = fail_index, .resize_fail_index = 0 });
+        if (compileAndFree(failing.allocator(), func)) |_| {
+            std.debug.print("fail index {d} of {d}: compile succeeded, induced failure {}, allocations {d}\n", .{ fail_index, needed, failing.has_induced_failure, failing.alloc_index });
+            return error.UnexpectedSuccess;
+        } else |err| {
+            if (err != error.OutOfMemory) {
+                std.debug.print("fail index {d} of {d}: error {s}\n", .{ fail_index, needed, @errorName(err) });
+                return err;
+            }
+            if (failing.allocated_bytes != failing.freed_bytes) {
+                std.debug.print("fail index {d} of {d}: leaked {d} bytes\n", .{ fail_index, needed, failing.allocated_bytes - failing.freed_bytes });
+                return error.MemoryLeakDetected;
+            }
+        }
+    }
 }
 
 fn compileAndFree(allocator: std.mem.Allocator, func: *Function) !void {
