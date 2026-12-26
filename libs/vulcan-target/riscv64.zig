@@ -98,6 +98,7 @@ const tests = struct {
     pub const vector_state = @import("riscv64/tests/vector_state.zig");
     pub const vector_unary = @import("riscv64/tests/vector_unary.zig");
     pub const vector_compare = @import("riscv64/tests/vector_compare.zig");
+    pub const vector_fma_call = @import("riscv64/tests/vector_fma_call.zig");
     pub const float_unary = @import("riscv64/tests/float_unary.zig");
     pub const int_spill = @import("riscv64/tests/int_spill.zig");
     pub const addrfold = @import("riscv64/tests/addrfold.zig");

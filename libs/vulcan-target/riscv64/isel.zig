@@ -2382,6 +2382,17 @@ fn fusesIntoNextArith(func: *const Function, insts: []const ir.function.Inst, id
     return countUses(func, result) == 1;
 }
 
+/// `fusesIntoNextArith` for an allocated function. A split action at the add or sub runs after the
+/// skipped mul, and it can write the register of a mul operand that dies at the mul.
+fn fusesArith(func: *const Function, alloc: *const Allocation, insts: []const ir.function.Inst, idx: usize, vpu: bool) bool {
+    if (!fusesIntoNextArith(func, insts, idx, vpu)) return false;
+    const at = alloc.def_pos[@backingInt(func.instResult(insts[idx]).?)] + 1;
+    for (alloc.actions.items) |act| {
+        if (act.at == at) return false;
+    }
+    return true;
+}
+
 /// Whether the scalar-float fused multiply-add at mul index `idx` may actually be emitted as a
 /// single R4-type `fmadd`/`fmsub`/`fnmsub`. This requires the shared `fusesIntoNextArith`
 /// eligibility, and that all four float values it involves (the mul's two operands, the
@@ -2395,7 +2406,7 @@ fn fusesIntoNextArith(func: *const Function, insts: []const ir.function.Inst, id
 /// This is only meaningful for a scalar-float mul. The RVV vector fused path has three vector
 /// scratch registers and keeps its own spill handling, so it does not consult this.
 fn fusesScalarFloatArith(func: *const Function, alloc: *const Allocation, insts: []const ir.function.Inst, idx: usize, vpu: bool) bool {
-    if (!fusesIntoNextArith(func, insts, idx, vpu)) return false;
+    if (!fusesArith(func, alloc, insts, idx, vpu)) return false;
     const mul = func.opcode(insts[idx]).arith;
     if (isVector(func, func.valueType(mul.lhs))) return false; // scalar-float only
     const mul_result = func.instResult(insts[idx]).?;
@@ -5097,7 +5108,7 @@ fn emitFrame(allocator: std.mem.Allocator, func: *const Function, caps: ModelCap
                     // materialization entirely. The `.arith` add/sub branch below re-checks the
                     // same predicate and emits the fused fmadd/fmsub/fnmsub on these operands,
                     // so the multiply is emitted exactly once (mirrors the icmp/if fusion above).
-                    if (a.op == .mul and fusesIntoNextArith(func, block_insts, inst_idx, vpu)) {
+                    if (a.op == .mul and fusesArith(func, alloc, block_insts, inst_idx, vpu)) {
                         // A vector mul always fuses (the RVV fused path below has three vector
                         // scratch registers). A scalar-float mul fuses only when every operand and
                         // result is register-resident (the R4-type fma needs three live source
@@ -5109,7 +5120,7 @@ fn emitFrame(allocator: std.mem.Allocator, func: *const Function, caps: ModelCap
                     if (isVector(func, func.valueType(a.lhs))) {
                         const result = func.instResult(inst).?;
                         if (vpu and a.op == .add and inst_idx >= 1 and
-                            fusesIntoNextArith(func, block_insts, inst_idx - 1, vpu))
+                            fusesArith(func, alloc, block_insts, inst_idx - 1, vpu))
                         {
                             // Fused et-soc VPU multiply-add (only the float add shape a*b+c fuses:
                             // the CORE-ET ISA has just `fmadd.ps`, no fmsub.ps/fnmsub.ps and no
@@ -5181,7 +5192,7 @@ fn emitFrame(allocator: std.mem.Allocator, func: *const Function, caps: ModelCap
                             try code.append(allocator, word);
                             try storeVpuVector(allocator, &code, alloc, vpu_vspill_base, result, inst_pos, rd);
                         } else if ((a.op == .add or a.op == .sub) and inst_idx >= 1 and
-                            fusesIntoNextArith(func, block_insts, inst_idx - 1, vpu))
+                            fusesArith(func, alloc, block_insts, inst_idx - 1, vpu))
                         {
                             // Fused RVV multiply-add/sub, the add/sub side (mirrors the scalar
                             // fused case below, and aarch64's vector FMLA/FMLS): the mul at
