@@ -355,7 +355,7 @@ pub fn writeModule(allocator: std.mem.Allocator, module: *const link.Module) Err
     var aux_counter: usize = 0;
 
     var caps: isel.ModelCaps = if (module.model) |m| isel.capsForModel(m) else .{};
-    caps.rvv = caps.rvv and module.rvv;
+    caps.vectors = caps.vectors and module.vectors;
     for (module.entries.items) |entry| {
         var compiled = try isel.compileFunction(allocator, entry.func, caps);
         defer compiled.deinit(allocator);
@@ -476,7 +476,7 @@ pub fn writeModuleWithDebug(allocator: std.mem.Allocator, module: *const link.Mo
     var text_off: u64 = 0;
 
     var caps: isel.ModelCaps = if (module.model) |m| isel.capsForModel(m) else .{};
-    caps.rvv = caps.rvv and module.rvv;
+    caps.vectors = caps.vectors and module.vectors;
     for (module.entries.items) |entry| {
         var compiled = try isel.compileFunction(allocator, entry.func, caps);
         defer compiled.deinit(allocator);

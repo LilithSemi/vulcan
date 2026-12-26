@@ -3784,7 +3784,7 @@ pub const ModelCaps = struct {
     /// Lower vector values to RVV. When false, a function with a vector value returns
     /// `error.Unsupported`, so the code has no V instruction. `vpu` puts vectors on the VPU
     /// instead, so this flag has no effect when `vpu` is set.
-    rvv: bool = true,
+    vectors: bool = true,
 };
 
 // RV64 adds can write over a dying source. For an FMA, prefer the addend
@@ -3957,7 +3957,7 @@ pub fn capsForModel(model: *const mm.Model) ModelCaps {
         // Belt-and-suspenders with model.zig's validate rule: shift_add needs Zba or XTheadBa.
         .fuse_shift_add = model.fuses(.shift_add) and (model.features.riscv64.zba or model.features.riscv64.xtheadba),
         .fuse_addr_hi_lo = model.fuses(.addr_hi_lo),
-        .rvv = model.features.riscv64.v,
+        .vectors = model.features.riscv64.v,
     };
 }
 
@@ -4239,7 +4239,7 @@ fn compileFunctionInternal(allocator: std.mem.Allocator, func: *const Function, 
     _ = try ir.softfp.lower(allocator, &work);
 
     // Every RVV instruction comes from a class 2 value, so no vector value means no RVV.
-    if (!caps.rvv and !caps.vpu and usesVector(&work)) return error.Unsupported;
+    if (!caps.vectors and !caps.vpu and usesVector(&work)) return error.Unsupported;
 
     // Split edges first, before any numbering is built. Two passes, exactly as the differential entries
     // do: `ir.critical_edge` splits every genuinely critical edge (giving the resolver a block for its

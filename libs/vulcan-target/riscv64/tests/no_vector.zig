@@ -1,6 +1,6 @@
-//! `ModelCaps.rvv = false`, for a host with no V extension. A function with a vector value
+//! `ModelCaps.vectors = false`, for a host with no V extension. A function with a vector value
 //! returns `error.Unsupported`, and a scalar function compiles as before and runs on a
-//! qemu-riscv64 CPU with V off. With `rvv = true` the same vector functions run on a CPU with V.
+//! qemu-riscv64 CPU with V off. With `vectors = true` the same vector functions run on a CPU with V.
 
 const std = @import("std");
 const ir = @import("vulcan-ir");
@@ -218,12 +218,12 @@ const Built = struct {
 };
 
 /// Fills `out` in place, because the module borrows the functions.
-fn build(out: *Built, shape: Shape, rvv: bool) !void {
+fn build(out: *Built, shape: Shape, vectors: bool) !void {
     out.main = try buildShape(shape);
     errdefer out.main.func.deinit();
     out.helper = try buildHelper();
     errdefer out.helper.deinit();
-    out.module = .{ .rvv = rvv };
+    out.module = .{ .vectors = vectors };
     errdefer out.module.deinit(testing.allocator);
     try out.module.addFunction(testing.allocator, "main", &out.main.func);
     if (shape == .spill) try out.module.addFunction(testing.allocator, "helper", &out.helper);
@@ -234,12 +234,12 @@ fn expectRejected(shape: Shape) !void {
     try build(&built, shape, false);
     defer built.deinit();
     try testing.expectError(error.Unsupported, link.compileModule(testing.allocator, &built.module));
-    try testing.expectError(error.Unsupported, isel.compileFunction(testing.allocator, &built.main.func, .{ .rvv = false }));
+    try testing.expectError(error.Unsupported, isel.compileFunction(testing.allocator, &built.main.func, .{ .vectors = false }));
 }
 
-fn expectRuns(shape: Shape, rvv: bool, backend: harness.Backend) !void {
+fn expectRuns(shape: Shape, vectors: bool, backend: harness.Backend) !void {
     var built: Built = undefined;
-    try build(&built, shape, rvv);
+    try build(&built, shape, vectors);
     defer built.deinit();
     try testing.expectEqual(expected(shape), try harness.runModule(testing.io, testing.allocator, &built.module, &.{}, backend));
 }
@@ -255,16 +255,16 @@ test "no vector: the qemu CPU without V traps on an RVV instruction" {
     try testing.expectEqual(@as(i64, 7), try harness.runCode(testing.io, testing.allocator, &code, &.{}, qemu_vector));
 }
 
-test "no vector: a scalar f32 function compiles and runs with rvv off" {
+test "no vector: a scalar f32 function compiles and runs with vectors off" {
     try expectRuns(.scalar, false, qemu_no_vector);
 }
 
-test "no vector: a scalar function gives the same words with rvv on and off" {
+test "no vector: a scalar function gives the same words with vectors on and off" {
     var b = try buildShape(.scalar);
     defer b.func.deinit();
     var on = try isel.compileFunction(testing.allocator, &b.func, .{});
     defer on.deinit(testing.allocator);
-    var off = try isel.compileFunction(testing.allocator, &b.func, .{ .rvv = false });
+    var off = try isel.compileFunction(testing.allocator, &b.func, .{ .vectors = false });
     defer off.deinit(testing.allocator);
     try testing.expectEqualSlices(u32, on.code, off.code);
     try testing.expectEqual(@as(usize, 0), countRvv(off.code));
@@ -294,7 +294,7 @@ test "no vector: a vector select" {
     try expectRejected(.select);
 }
 
-test "no vector: rvv on emits RVV words for a vector function" {
+test "no vector: vectors on emits RVV words for a vector function" {
     var b = try buildShape(.add);
     defer b.func.deinit();
     var on = try isel.compileFunction(testing.allocator, &b.func, .{});
@@ -302,7 +302,7 @@ test "no vector: rvv on emits RVV words for a vector function" {
     try testing.expect(countRvv(on.code) > 0);
 }
 
-test "no vector: the vpu path ignores rvv" {
+test "no vector: the vpu path ignores vectors" {
     // The VPU has 8 lanes.
     var b = try Builder.init();
     defer b.func.deinit();
@@ -316,14 +316,14 @@ test "no vector: the vpu path ignores rvv" {
     b.ret(try b.inst(b.i64_t, .{ .convert = .{ .value = w } }));
     var on = try isel.compileFunction(testing.allocator, &b.func, .{ .vpu = true });
     defer on.deinit(testing.allocator);
-    var off = try isel.compileFunction(testing.allocator, &b.func, .{ .vpu = true, .rvv = false });
+    var off = try isel.compileFunction(testing.allocator, &b.func, .{ .vpu = true, .vectors = false });
     defer off.deinit(testing.allocator);
     try testing.expectEqualSlices(u32, on.code, off.code);
 }
 
-test "no vector: a model takes rvv from its V feature" {
-    try testing.expect(!isel.capsForModel(mm.modelFor(.@"river-rc1.f")).rvv);
-    try testing.expect(!isel.capsForModel(mm.modelFor(.@"et-soc")).rvv);
+test "no vector: a model takes vectors from its V feature" {
+    try testing.expect(!isel.capsForModel(mm.modelFor(.@"river-rc1.f")).vectors);
+    try testing.expect(!isel.capsForModel(mm.modelFor(.@"et-soc")).vectors);
     try testing.expect(isel.capsForModel(mm.modelFor(.@"et-soc")).vpu);
 }
 
@@ -343,13 +343,13 @@ fn laneBits(lane: usize) u64 {
 test "no vector: a vector entry param" {
     var b = try buildParamCallee();
     defer b.func.deinit();
-    try testing.expectError(error.Unsupported, isel.compileFunction(testing.allocator, &b.func, .{ .rvv = false }));
-    var module: link.Module = .{ .rvv = false };
+    try testing.expectError(error.Unsupported, isel.compileFunction(testing.allocator, &b.func, .{ .vectors = false }));
+    var module: link.Module = .{ .vectors = false };
     defer module.deinit(testing.allocator);
     try module.addFunction(testing.allocator, "callee", &b.func);
     try testing.expectError(error.Unsupported, link.compileModule(testing.allocator, &module));
 
-    module.rvv = true;
+    module.vectors = true;
     var linked = try link.compileModule(testing.allocator, &module);
     defer linked.deinit(testing.allocator);
     const a = testing.allocator;
