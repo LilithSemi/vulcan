@@ -4885,16 +4885,16 @@ fn emitFrame(allocator: std.mem.Allocator, func: *const Function, caps: ModelCap
         }
     }
 
-    // Configure the RVV unit once for the fixed 4-lane f32 group. VL and SEW persist as CPU state and
-    // nothing in a vector function changes them, so one vsetivli suffices for every vle32/vse32/arith.
+    // Configure the RVV unit for the fixed 4-lane f32 group. VL and SEW persist as CPU state. A callee
+    // can change them, so each call in a vector function sets them again (see `vector_state`).
     // The default path fires this exactly as before (`alloc.vector.count() != 0`, byte-identical). The
     // shared Wimmer path additionally spills/splits vectors (a vector live across a call), so it can
     // hold vectors only in slots or split segments with `vector.count()` zero, yet still emit vle32/
     // vse32 that need VL set - so fire the preamble on those signals too, gated on `edge_move_driven`
     // (the Wimmer-only flag, always false on the default path) to keep default emission byte-identical.
-    if (!vpu and (alloc.vector.count() != 0 or vector_param_sew64 or
-        (alloc.edge_move_driven and (alloc.vector_spill_count != 0 or alloc.vector_segments.count() != 0))))
-        try code.append(allocator, encode.vsetivli(.x0, 4, 0xD0));
+    const vector_state = !vpu and (alloc.vector.count() != 0 or vector_param_sew64 or
+        (alloc.edge_move_driven and (alloc.vector_spill_count != 0 or alloc.vector_segments.count() != 0)));
+    if (vector_state) try code.append(allocator, encode.vsetivli(.x0, 4, 0xD0));
     // et-soc VPU mask preamble: VPU arithmetic is predicated by an M0..M7 mask register bank
     // rather than a vector length (there is no vtype/VL to configure), so a full-width 8-lane
     // op needs every mask bit set. Write M0 = 0xFF once, up front, analogous to the RVV
@@ -6176,6 +6176,7 @@ fn emitFrame(allocator: std.mem.Allocator, func: *const Function, caps: ModelCap
                     // jal ra, <callee>. The target is a relocation.
                     try relocs.append(allocator, .{ .offset = code.items.len, .symbol = func.symbolName(c.symbol) });
                     try code.append(allocator, encode.jal(.x1, 0));
+                    if (vector_state) try code.append(allocator, encode.vsetivli(.x0, 4, 0xD0));
                     if (stack_area != 0) try code.append(allocator, encode.addi(.x2, .x2, stack_area));
 
                     // A result returns in a0 / fa0. Route it to its register or slot.
@@ -6941,6 +6942,7 @@ fn emitFrame(allocator: std.mem.Allocator, func: *const Function, caps: ModelCap
                     // jalr ra, target_reg, 0. Unlike `jal` (a relocatable direct call), the
                     // target is a runtime value already resolved into `target_reg` above.
                     try code.append(allocator, encode.jalr(.x1, target_reg, 0));
+                    if (vector_state) try code.append(allocator, encode.vsetivli(.x0, 4, 0xD0));
                     if (stack_area != 0) try code.append(allocator, encode.addi(.x2, .x2, stack_area));
 
                     // A result returns in a0 / fa0. Route it to its register or slot (identical
