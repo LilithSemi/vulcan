@@ -360,6 +360,13 @@ fn isRvvWidth(func: *const Function, ty: ir.types.Type) bool {
     };
 }
 
+fn isF32x4(func: *const Function, ty: ir.types.Type) bool {
+    return switch (func.types.type_kind(ty)) {
+        .vector => |v| v.len == 4 and func.types.type_kind(v.elem) == .float and func.types.type_kind(v.elem).float == .f32,
+        else => false,
+    };
+}
+
 /// Float argument register `i`: fa0 = f10, fa1 = f11, ...
 fn fargReg(i: usize) FReg {
     return @fromBackingInt(@intCast(@as(u5, @intCast(10 + i))));
@@ -1209,6 +1216,36 @@ pub fn emitRoundToIntegral(
     }
     if (work != rd) try code.append(allocator, if (d64) encode.fmv_d(rd, work) else encode.fmv_s(rd, work));
     code.items[branch_at] = encode.beq(scratch, .x0, @intCast((code.items.len - branch_at) * 4));
+}
+
+/// The vector form of `emitRoundToIntegral` for a `<4 x f32>`. A lane whose exponent is below
+/// 127 + 23 converts to an integer and back under the mask in v0, then takes the source sign
+/// again. Other lanes (NaN, infinity and large magnitudes) copy through. The compare is on the bits
+/// and the converts are masked, so a copied lane raises no flag. `vector_scratch`, v0 and `scratch`
+/// are clobbered.
+fn emitVectorRoundToIntegral(
+    allocator: std.mem.Allocator,
+    code: *std.ArrayList(u32),
+    vd: VReg,
+    vs: VReg,
+    scratch: Reg,
+    rm: encode.RoundingMode,
+) std.mem.Allocator.Error!void {
+    std.debug.assert(vs != vector_scratch and vd != vector_scratch);
+    const work = vector_scratch;
+    try code.append(allocator, encode.vsll_vi(work, vs, 1));
+    try loadImm32(allocator, code, scratch, (127 + 23) << 24);
+    try code.append(allocator, encode.vmsltu_vx(.v0, work, scratch));
+    if (rm == .rtz) {
+        try code.append(allocator, encode.masked(encode.vfcvt_rtz_x_f_v(work, vs)));
+    } else {
+        try code.append(allocator, encode.fsrmi(scratch, rm));
+        try code.append(allocator, encode.masked(encode.vfcvt_x_f_v(work, vs)));
+        try code.append(allocator, encode.fsrm(scratch));
+    }
+    try code.append(allocator, encode.masked(encode.vfcvt_f_x_v(work, work)));
+    try code.append(allocator, encode.masked(encode.vfsgnj_vv(work, work, vs)));
+    try code.append(allocator, encode.vmerge_vvm(vd, vs, work));
 }
 
 /// The sp-relative byte offset of f128 value `v`'s LOW 64-bit half in its 16-byte class-4 slot (the
@@ -5528,6 +5565,21 @@ fn emitFrame(allocator: std.mem.Allocator, func: *const Function, caps: ModelCap
                     const result = func.instResult(inst).?;
                     const src_ty = func.valueType(u.value);
                     const dst_ty = func.valueType(result);
+                    if (isVector(func, src_ty) or isVector(func, dst_ty)) {
+                        if (vpu or u.op == .reinterpret or !isF32x4(func, dst_ty)) return error.Unsupported;
+                        const vs = try reloadVector(allocator, &code, alloc, vspill_base, u.value, inst_pos, vec_op0, spill_scratch1);
+                        const vd = dstVector(alloc, result, inst_pos, vec_work);
+                        switch (u.op) {
+                            .sqrt => try code.append(allocator, encode.vfsqrt_v(vd, vs)),
+                            .floor => try emitVectorRoundToIntegral(allocator, &code, vd, vs, scratch_reg, .rdn),
+                            .ceil => try emitVectorRoundToIntegral(allocator, &code, vd, vs, scratch_reg, .rup),
+                            .trunc => try emitVectorRoundToIntegral(allocator, &code, vd, vs, scratch_reg, .rtz),
+                            .nearest => try emitVectorRoundToIntegral(allocator, &code, vd, vs, scratch_reg, .rne),
+                            .reinterpret => unreachable,
+                        }
+                        try storeVector(allocator, &code, alloc, vspill_base, result, inst_pos, vd, spill_scratch1);
+                        continue;
+                    }
                     if (u.op != .reinterpret) {
                         // f16 and f128 math has no lowering here, as on aarch64.
                         const d = switch (func.types.type_kind(dst_ty)) {

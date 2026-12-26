@@ -179,6 +179,40 @@ pub fn vfsgnjn_vv(vd: VReg, vs2: VReg, vs1: VReg) u32 {
     return opfvv(0b001001, vd, vs2, vs1);
 }
 
+/// `vfsqrt.v vd, vs2`: per-lane square root. A unary op of `funct6` 010011, selected by the `vs1`
+/// field.
+pub fn vfsqrt_v(vd: VReg, vs2: VReg) u32 {
+    return opfvv(0b010011, vd, vs2, .v0);
+}
+
+/// `vfsgnj.vv vd, vs2, vs1`: the magnitude of `vs2` with the sign of `vs1`.
+pub fn vfsgnj_vv(vd: VReg, vs2: VReg, vs1: VReg) u32 {
+    return opfvv(0b001000, vd, vs2, vs1);
+}
+
+/// `vfsgnjx.vv vd, vs2, vs1`: the sign of `vs2` xor the sign of `vs1`. With one register for both
+/// sources it is an absolute value.
+pub fn vfsgnjx_vv(vd: VReg, vs2: VReg, vs1: VReg) u32 {
+    return opfvv(0b001010, vd, vs2, vs1);
+}
+
+/// `op, v0.t`: the form of an unmasked vector op that writes only the lanes `v0` names. An
+/// inactive lane raises no exception.
+pub fn masked(word: u32) u32 {
+    return word & vm_clear;
+}
+
+/// `fsrmi rd, rm`: set the dynamic rounding mode to `rm` and read the old mode into `rd`. It is
+/// `csrrwi rd, frm, rm`.
+pub fn fsrmi(rd: Reg, rm: RoundingMode) u32 {
+    return 0b1110011 | (num(rd) << 7) | (0b101 << 12) | (@as(u32, @backingInt(rm)) << 15) | (@as(u32, 0x002) << 20);
+}
+
+/// `fsrm rs1`: set the dynamic rounding mode from `rs1`. It is `csrw frm, rs1`.
+pub fn fsrm(rs1: Reg) u32 {
+    return csrw(0x002, rs1);
+}
+
 /// The float compares, which write one BIT per lane into a mask register exactly as the integer
 /// ones do. There is no greater-than in the vector-vector form; it is less-than with the operands
 /// swapped.
@@ -260,7 +294,7 @@ pub fn vfcvt_rtz_x_f_v(vd: VReg, vs2: VReg) u32 {
     return 0b1010111 | (vnum(vd) << 7) | (0b001 << 12) | (@as(u32, 0b00111) << 15) | (vnum(vs2) << 20) | (@as(u32, 1) << 25) | (@as(u32, 0b010010) << 26);
 }
 
-/// `vfcvt.x.f.v vd, vs2`: per-lane float to signed integer, rounding to nearest even.
+/// `vfcvt.x.f.v vd, vs2`: per-lane float to signed integer, rounded by the dynamic mode in `frm`.
 pub fn vfcvt_x_f_v(vd: VReg, vs2: VReg) u32 {
     return 0b1010111 | (vnum(vd) << 7) | (0b001 << 12) | (@as(u32, 0b00001) << 15) | (vnum(vs2) << 20) | (@as(u32, 1) << 25) | (@as(u32, 0b010010) << 26);
 }
@@ -2630,4 +2664,21 @@ test "the mask reductions differ from vmv.x.s only in vs1" {
     try std.testing.expectEqual(@as(u32, 0x42582fd7), vcpop_m(.x31, .v5));
     try std.testing.expectEqual(@as(u32, 0x4258afd7), vfirst_m(.x31, .v5));
     try std.testing.expectEqual(@as(u32, 0x42502fd7), vmv_x_s(.x31, .v5));
+}
+
+test "the RVV square root, sign injection, masked converts and frm writes match LLVM's assembler" {
+    // Reference words from `llvm-mc -triple=riscv64 -mattr=+v,+f -show-encoding`.
+    try std.testing.expectEqual(@as(u32, 0x4e2010d7), vfsqrt_v(.v1, .v2));
+    try std.testing.expectEqual(@as(u32, 0x4fc01f57), vfsqrt_v(.v30, .v28));
+    try std.testing.expectEqual(@as(u32, 0x224291d7), vfsgnj_vv(.v3, .v4, .v5));
+    try std.testing.expectEqual(@as(u32, 0x204291d7), masked(vfsgnj_vv(.v3, .v4, .v5)));
+    try std.testing.expectEqual(@as(u32, 0x2bce1fd7), vfsgnjx_vv(.v31, .v28, .v28));
+    try std.testing.expectEqual(@as(u32, 0x49c09fd7), masked(vfcvt_x_f_v(.v31, .v28)));
+    try std.testing.expectEqual(@as(u32, 0x49f19fd7), masked(vfcvt_f_x_v(.v31, .v31)));
+    try std.testing.expectEqual(@as(u32, 0x49c39fd7), masked(vfcvt_rtz_x_f_v(.v31, .v28)));
+    try std.testing.expectEqual(@as(u32, 0x5dcf80d7), vmerge_vvm(.v1, .v28, .v31));
+    try std.testing.expectEqual(@as(u32, 0x97c0bfd7), vsll_vi(.v31, .v28, 1));
+    try std.testing.expectEqual(@as(u32, 0x6bf34057), vmsltu_vx(.v0, .v31, .x6));
+    try std.testing.expectEqual(@as(u32, 0x00215373), fsrmi(.x6, .rdn));
+    try std.testing.expectEqual(@as(u32, 0x00231073), fsrm(.x6));
 }
