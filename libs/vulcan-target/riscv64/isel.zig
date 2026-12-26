@@ -998,6 +998,49 @@ fn emitFloatToIntReinterpret(
     }
 }
 
+fn isScalarIntLike(func: *const Function, ty: ir.types.Type) bool {
+    return switch (func.types.type_kind(ty)) {
+        .int, .bool, .ptr => true,
+        else => false,
+    };
+}
+
+/// Emit an integer to integer bit reinterpret. A value narrower than 64 bits is held extended to
+/// XLEN by its signedness, so the copy is extended again for the destination type: an i32 to u32
+/// clears the upper 32 bits, a u32 to i32 copies bit 31 into them.
+fn emitIntReinterpret(
+    allocator: std.mem.Allocator,
+    code: *std.ArrayList(u32),
+    spill_base: u32,
+    src: IntLoc,
+    dst: IntLoc,
+    bits: u16,
+    signed: bool,
+) std.mem.Allocator.Error!void {
+    const rs = switch (src) {
+        .reg => |r| r,
+        .slot => |slot| blk: {
+            try code.append(allocator, encode.ld(spill_scratch0, .x2, @intCast(spill_base + slot * 8)));
+            break :blk spill_scratch0;
+        },
+    };
+    const rd = switch (dst) {
+        .reg => |r| r,
+        .slot => spill_scratch0,
+    };
+    if (bits >= 64) {
+        if (rd != rs) try code.append(allocator, encode.addi(rd, rs, 0));
+    } else {
+        const shift: u6 = @intCast(64 - bits);
+        try code.append(allocator, encode.slli(rd, rs, shift));
+        try code.append(allocator, if (signed) encode.srai(rd, rd, shift) else encode.srli(rd, rd, shift));
+    }
+    switch (dst) {
+        .reg => {},
+        .slot => |slot| try code.append(allocator, encode.sd(rd, .x2, @intCast(spill_base + slot * 8))),
+    }
+}
+
 fn emitIntSelectArm(
     allocator: std.mem.Allocator,
     code: *std.ArrayList(u32),
@@ -5510,6 +5553,19 @@ fn emitFrame(allocator: std.mem.Allocator, func: *const Function, caps: ModelCap
                     }
                     const src_float = isFloat(func, src_ty);
                     const dst_float = isFloat(func, dst_ty);
+                    if (!src_float and !dst_float) {
+                        if (!isScalarIntLike(func, src_ty) or !isScalarIntLike(func, dst_ty)) return error.Unsupported;
+                        try emitIntReinterpret(
+                            allocator,
+                            &code,
+                            spill_base,
+                            intLocationAt(alloc, u.value, inst_pos),
+                            intLocationAt(alloc, result, inst_pos),
+                            intBits(func, dst_ty),
+                            isSignedInt(func, dst_ty),
+                        );
+                        continue;
+                    }
                     if (src_float == dst_float) return error.Unsupported;
                     if (src_float) {
                         const d = reinterpretIsDouble(func, src_ty, dst_ty) orelse return error.Unsupported;

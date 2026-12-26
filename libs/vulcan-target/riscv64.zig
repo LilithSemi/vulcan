@@ -94,6 +94,7 @@ const tests = struct {
     pub const soft_floats = @import("riscv64/tests/soft_floats.zig");
     pub const no_vector = @import("riscv64/tests/no_vector.zig");
     pub const callee_saved = @import("riscv64/tests/callee_saved.zig");
+    pub const int_reinterpret = @import("riscv64/tests/int_reinterpret.zig");
     pub const float_unary = @import("riscv64/tests/float_unary.zig");
     pub const int_spill = @import("riscv64/tests/int_spill.zig");
     pub const addrfold = @import("riscv64/tests/addrfold.zig");

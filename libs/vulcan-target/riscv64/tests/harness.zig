@@ -118,7 +118,8 @@ fn argReg(i: usize) encode.Reg {
 fn loadImmInto(allocator: std.mem.Allocator, words: *std.ArrayList(u32), reg: encode.Reg, val: i64) std.mem.Allocator.Error!void {
     if (val >= -2048 and val <= 2047) {
         try words.append(allocator, encode.addi(reg, .x0, @intCast(val)));
-    } else if (val >= std.math.minInt(i32) and val <= std.math.maxInt(i32)) {
+    } else if (val >= std.math.minInt(i32) and val <= std.math.maxInt(i32) - 0x800) {
+        // Above that bound the rounded upper part is 0x80000, which `lui` sign-extends.
         const bits: u32 = @bitCast(@as(i32, @intCast(val)));
         const hi: u20 = @truncate((bits +% 0x800) >> 12);
         const lo: i12 = @bitCast(@as(u12, @truncate(bits)));
