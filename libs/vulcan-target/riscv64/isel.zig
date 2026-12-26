@@ -4343,6 +4343,36 @@ fn rebindSymbolName(func: *const Function, name: []const u8) []const u8 {
 /// except for the defensive sort of its action list. Byte-identical for every existing caller (the
 /// full riscv64 suite proves it).
 fn emitFromAllocation(allocator: std.mem.Allocator, func: *const Function, caps: ModelCaps, uses_f16: bool, reachable: []const bool, alloc: *Allocation, fold: *const addrfold.Analysis) Error!Compiled {
+    // x8 (s0) is callee-saved, but the spill and call scratch use it. A function that writes it
+    // is emitted again with x8 saved in the frame and restored in the epilogue.
+    var compiled = try emitFrame(allocator, func, caps, uses_f16, reachable, alloc, fold, false);
+    if (!writesX8(compiled.code)) return compiled;
+    compiled.deinit(allocator);
+    return emitFrame(allocator, func, caps, uses_f16, reachable, alloc, fold, true);
+}
+
+/// Whether a word of `code` can write x8. A word whose kind is not known counts as a write.
+fn writesX8(code: []const u32) bool {
+    for (code) |word| {
+        if ((word >> 7) & 0x1F != 8) continue;
+        const funct3 = (word >> 12) & 7;
+        switch (word & 0x7F) {
+            // Stores, branches, float loads and fused float ops have no integer rd. A fence writes nothing.
+            0x23, 0x27, 0x63, 0x07, 0x43, 0x47, 0x4B, 0x4F, 0x0F => {},
+            // OP-FP writes an integer rd only for compares, float to int converts, fmv.x and fclass.
+            0x53 => switch (word >> 27) {
+                0b10100, 0b11000, 0b11100 => return true,
+                else => {},
+            },
+            // OP-V writes an integer rd only for vsetvli and the OPMVV group with funct6 010000.
+            0x57 => if (funct3 == 7 or (funct3 == 2 and word >> 26 == 0b010000)) return true,
+            else => return true,
+        }
+    }
+    return false;
+}
+
+fn emitFrame(allocator: std.mem.Allocator, func: *const Function, caps: ModelCaps, uses_f16: bool, reachable: []const bool, alloc: *Allocation, fold: *const addrfold.Analysis, save_x8: bool) Error!Compiled {
     const word_only = caps.tune_c906 and try wordOnlyIntegerUses(allocator, func);
     const fetch_align = caps.fetch_align;
     const vpu = caps.vpu;
@@ -4453,6 +4483,12 @@ fn emitFromAllocation(allocator: std.mem.Allocator, func: *const Function, caps:
             try used_saved.append(allocator, .{ .reg = s, .off = @intCast(frame) });
             frame += 8;
         }
+    }
+    if (save_x8) {
+        frame = alignUp(frame, 8);
+        if (frame > 2047) return error.Unsupported;
+        try used_saved.append(allocator, .{ .reg = .x8, .off = @intCast(frame) });
+        frame += 8;
     }
 
     // ...and a slot for each callee-saved float register used.
