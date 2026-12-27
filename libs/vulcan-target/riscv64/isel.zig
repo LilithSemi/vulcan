@@ -7178,21 +7178,13 @@ fn emitFrame(allocator: std.mem.Allocator, func: *const Function, caps: ModelCap
                     // value (`cl.target`), not a relocatable symbol, and the branch is `jalr`
                     // (through a register) instead of `jal` (through a relocation).
                     //
-                    // Stage the target into `spill_scratch1` (x8) unconditionally, before any
-                    // argument moves touch a0-a7. `reloadInt` only reloads through its scratch
-                    // when `cl.target` is spilled. When the allocator left it resident in a
-                    // register, `reloadInt` returns that register verbatim, which can be any of
-                    // a0-a7 (an argument register). The arg-setup sequence below writes new
-                    // values into a0-a7 (directly, via `parallelMoveInt`'s `spill_scratch0`/x6
-                    // cycle-break, and via the spilled-arg reloads after it), so leaving the
-                    // target sitting in an argument register would let that setup clobber it
-                    // before the `jalr` reads it. Forcing an explicit copy into the dedicated,
-                    // non-argument `spill_scratch1` (x8) here, mirroring aarch64's unconditional
-                    // copy into `x16` and x86_64's into `r10`, makes the staging safe regardless
-                    // of where the allocator placed the target.
-                    const target_raw = try reloadInt(allocator, &code, alloc, spill_base, cl.target, inst_pos, spill_scratch1);
-                    if (target_raw != spill_scratch1) try code.append(allocator, encode.addi(spill_scratch1, target_raw, 0)); // mv
-                    const target_reg = spill_scratch1;
+                    // Stage the target into ra before the argument moves, which can write over
+                    // a0-a7, x6 and any temporary that holds an argument. The call writes ra
+                    // after it reads the target, and a function that calls saves ra already, so
+                    // the staging needs no register save of its own.
+                    const target_raw = try reloadInt(allocator, &code, alloc, spill_base, cl.target, inst_pos, .x1);
+                    if (target_raw != .x1) try code.append(allocator, encode.addi(.x1, target_raw, 0)); // mv
+                    const target_reg: Reg = .x1;
 
                     var int_moves: std.ArrayList(RegMove) = .empty;
                     defer int_moves.deinit(allocator);
