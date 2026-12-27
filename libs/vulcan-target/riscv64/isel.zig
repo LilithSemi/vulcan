@@ -10,6 +10,7 @@ const emit = @import("emit.zig");
 const schedule = @import("schedule.zig");
 const layout = @import("vulcan-opt").layout;
 const loops = @import("vulcan-opt").loops;
+const dce = @import("vulcan-opt").dce;
 const dominators = @import("vulcan-opt").dominators;
 const mm = @import("vulcan-opt").microarch;
 const wimmer = @import("../wimmer.zig");
@@ -583,6 +584,128 @@ fn applyFoldRewriteRiscv(func: *Function, fold: *const addrfold.Analysis) void {
             _ = list.orderedRemove(i); // the next inst slides into i, so do not advance
         }
     }
+}
+
+const ConstKey = struct { ty: ir.types.Type, float: bool, bits: u64 };
+const ConstCopy = struct { value: Value, pos: usize };
+
+fn floatConstKey(func: *const Function, inst: ir.function.Inst) ?ConstKey {
+    const result = func.instResult(inst) orelse return null;
+    const ty = func.valueType(result);
+    if (!isFloat(func, ty) or isQuad(func, ty)) return null;
+    return switch (func.opcode(inst)) {
+        .fconst => |val| .{ .ty = ty, .float = true, .bits = @bitCast(val) },
+        .iconst => |c| .{ .ty = ty, .float = false, .bits = @bitCast(c) },
+        else => null,
+    };
+}
+
+/// Give each block its own copy of each scalar float constant that it uses, before the first use.
+/// Equal constants in a block share one copy. A constant costs one to three instructions to make,
+/// so this is cheaper than a register held across the function or a spill and reload. A block in
+/// a loop that does not contain the definition keeps the original value.
+fn rematerializeFloatConstants(allocator: std.mem.Allocator, func: *Function, reachable: []const bool) Error!void {
+    var consts: std.ArrayList(Value) = .empty;
+    defer consts.deinit(allocator);
+    const def_block = try allocator.alloc(u32, func.valueCount());
+    defer allocator.free(def_block);
+    for (0..func.blockCount()) |bi| {
+        if (!reachable[bi]) continue;
+        for (func.blockInsts(@fromBackingInt(@intCast(bi)))) |inst| {
+            if (floatConstKey(func, inst) == null) continue;
+            const v = func.instResult(inst).?;
+            def_block[@backingInt(v)] = @intCast(bi);
+            try consts.append(allocator, v);
+        }
+    }
+    if (consts.items.len == 0) return;
+
+    var li = try loops.analyze(allocator, func);
+    defer li.deinit(allocator);
+
+    // Use counts accumulate block by block, so a block's count is the change across it.
+    const uses = try allocator.alloc(u32, func.valueCount());
+    defer allocator.free(uses);
+    @memset(uses, 0);
+    const before = try allocator.alloc(u32, consts.items.len);
+    defer allocator.free(before);
+
+    var copies: std.AutoArrayHashMapUnmanaged(ConstKey, ConstCopy) = .empty;
+    defer copies.deinit(allocator);
+    var rebuilt: std.ArrayList(ir.function.Inst) = .empty;
+    defer rebuilt.deinit(allocator);
+
+    for (0..func.blockCount()) |bi| {
+        if (!reachable[bi]) continue;
+        const block: Block = @fromBackingInt(@intCast(bi));
+        for (consts.items, 0..) |c, i| before[i] = uses[@backingInt(c)];
+        dce.countBlockUses(func, block, uses);
+        copies.clearRetainingCapacity();
+        for (consts.items, 0..) |c, i| {
+            if (uses[@backingInt(c)] == before[i]) continue;
+            if (inForeignLoop(&li, bi, def_block[@backingInt(c)])) continue;
+            const insts = func.blockInsts(block);
+            var first: usize = insts.len;
+            for (insts, 0..) |inst, idx| {
+                if (usesInInst(func, inst, c) != 0) {
+                    first = idx;
+                    break;
+                }
+            }
+            first = fusionStart(func, block, first);
+            const key = floatConstKey(func, func.definingInst(c).?).?;
+            const entry = try copies.getOrPut(allocator, key);
+            if (entry.found_existing) {
+                entry.value_ptr.pos = @min(entry.value_ptr.pos, first);
+            } else {
+                const copy = try func.createInst(key.ty, func.opcode(func.definingInst(c).?));
+                entry.value_ptr.* = .{ .value = copy, .pos = first };
+            }
+            func.replaceUsesIn(block, c, entry.value_ptr.value);
+        }
+        if (copies.count() == 0) continue;
+        rebuilt.clearRetainingCapacity();
+        const insts = func.blockInsts(block);
+        for (0..insts.len + 1) |idx| {
+            for (copies.values()) |copy| {
+                if (copy.pos == idx) try rebuilt.append(allocator, func.definingInst(copy.value).?);
+            }
+            if (idx < insts.len) try rebuilt.append(allocator, insts[idx]);
+        }
+        try func.setBlockInsts(block, rebuilt.items);
+    }
+
+    // An original with no use left is dead.
+    const left = try allocator.alloc(u32, func.valueCount());
+    defer allocator.free(left);
+    dce.countUses(func, left);
+    for (consts.items) |c| {
+        if (left[@backingInt(c)] != 0) continue;
+        const list = func.blockInstsMut(@fromBackingInt(def_block[@backingInt(c)]));
+        const at = std.mem.indexOfScalar(ir.function.Inst, list.items, func.definingInst(c).?).?;
+        _ = list.orderedRemove(at);
+    }
+}
+
+fn inForeignLoop(li: *const loops.LoopInfo, block: usize, def: u32) bool {
+    for (li.loops) |l| {
+        if (l.contains(block) and !l.contains(def)) return true;
+    }
+    return false;
+}
+
+/// Move an insert point before `pos` back over each instruction whose result the next one reads,
+/// so a copy never splits a pair that isel fuses.
+fn fusionStart(func: *const Function, block: Block, pos: usize) usize {
+    const insts = func.blockInsts(block);
+    var p = pos;
+    while (p > 0) {
+        const result = func.instResult(insts[p - 1]) orelse break;
+        const read = if (p < insts.len) usesInInst(func, insts[p], result) else usesInTerm(func, block, result);
+        if (read == 0) break;
+        p -= 1;
+    }
+    return p;
 }
 
 fn isFloatTempRegVpu(reg: FReg) bool {
@@ -1396,6 +1519,13 @@ fn emitSplitAction(allocator: std.mem.Allocator, code: *std.ArrayList(u32), func
 /// `.global_addr`), but this helper is a free function called from about 25 sites with no `ModelCaps`
 /// in scope. So it carries no adjacency assert of its own. Threading `caps` through every call
 /// site just for an assert is not worth it, and the invariant holds unconditionally regardless.
+/// The integer register that holds `bits` for a move into a float register. Zero is x0.
+fn floatBitsReg(allocator: std.mem.Allocator, code: *std.ArrayList(u32), bits: u64, wide: bool) std.mem.Allocator.Error!Reg {
+    if (bits == 0) return .x0;
+    if (wide) try loadImm64(allocator, code, scratch_reg, bits) else try loadImm32(allocator, code, scratch_reg, @truncate(bits));
+    return scratch_reg;
+}
+
 fn loadImm32(allocator: std.mem.Allocator, code: *std.ArrayList(u32), rd: Reg, bits: u32) std.mem.Allocator.Error!void {
     const signed: i32 = @bitCast(bits);
     if (signed >= -2048 and signed <= 2047) {
@@ -1404,7 +1534,7 @@ fn loadImm32(allocator: std.mem.Allocator, code: *std.ArrayList(u32), rd: Reg, b
         const hi: u20 = @truncate((bits +% 0x800) >> 12);
         const lo: i12 = @bitCast(@as(u12, @truncate(bits)));
         try code.append(allocator, encode.lui(rd, hi));
-        try code.append(allocator, encode.addi(rd, rd, lo));
+        if (lo != 0) try code.append(allocator, encode.addi(rd, rd, lo));
         // Rounding the upper bits can make LUI sign-extend a positive constant.
         if (signed > 0 and hi == 0x80000) {
             try code.append(allocator, encode.slli(rd, rd, 32));
@@ -4402,6 +4532,7 @@ fn compileFunctionInternal(allocator: std.mem.Allocator, func: *const Function, 
     // the reachability-aware isel path (the matmul enabler) keeps working.
     const reachable = try ir.reachable.neutralizeUnreachable(allocator, &work);
     defer allocator.free(reachable);
+    if (caps.floats == .hard and !caps.vpu) try rematerializeFloatConstants(allocator, &work, reachable);
 
     // Address-mode folding is a pre-allocation IR rewrite, so it is sound under the fold-agnostic shared
     // Wimmer allocator (which reads only the actual IR operands). `analyze` recognizes each foldable
@@ -5457,8 +5588,8 @@ fn emitFrame(allocator: std.mem.Allocator, func: *const Function, caps: ModelCap
                         // register the value was never assigned.
                         const fr = dstFloat(alloc, res, inst_pos, fspill0);
                         if (is64Float(func, func.valueType(res))) {
-                            try loadImm64(allocator, &code, scratch_reg, @bitCast(c));
-                            try code.append(allocator, encode.fmv_d_x(fr, scratch_reg));
+                            const src = try floatBitsReg(allocator, &code, @bitCast(c), true);
+                            try code.append(allocator, encode.fmv_d_x(fr, src));
                             try storeFloat(allocator, &code, alloc, float_spill_base, res, inst_pos, true, fr);
                             continue;
                         }
@@ -5473,8 +5604,8 @@ fn emitFrame(allocator: std.mem.Allocator, func: *const Function, caps: ModelCap
                             try code.append(allocator, encode.fmv_h_x(fr, scratch_reg));
                         } else {
                             const bits: u32 = @truncate(@as(u64, @bitCast(c)));
-                            try loadImm32(allocator, &code, scratch_reg, bits);
-                            try code.append(allocator, encode.fmv_w_x(fr, scratch_reg));
+                            const src = try floatBitsReg(allocator, &code, bits, false);
+                            try code.append(allocator, encode.fmv_w_x(fr, src));
                         }
                         try storeFloat(allocator, &code, alloc, float_spill_base, res, inst_pos, false, fr);
                         continue;
@@ -5501,8 +5632,8 @@ fn emitFrame(allocator: std.mem.Allocator, func: *const Function, caps: ModelCap
                         // it into the float register with `fmv.d.x`. Needed for a `double` argument
                         // to a variadic call such as `printf("%.1f", 3.5)`.
                         const fr = dstFloat(alloc, result, inst_pos, fspill0);
-                        try loadImm64(allocator, &code, scratch_reg, @bitCast(val));
-                        try code.append(allocator, encode.fmv_d_x(fr, scratch_reg));
+                        const src = try floatBitsReg(allocator, &code, @bitCast(val), true);
+                        try code.append(allocator, encode.fmv_d_x(fr, src));
                         try storeFloat(allocator, &code, alloc, float_spill_base, result, inst_pos, true, fr);
                         continue;
                     }
@@ -5524,8 +5655,8 @@ fn emitFrame(allocator: std.mem.Allocator, func: *const Function, caps: ModelCap
                         @bitCast(@as(f32, @as(f16, @floatCast(val))))
                     else
                         @bitCast(@as(f32, @floatCast(val)));
-                    try loadImm32(allocator, &code, scratch_reg, bits);
-                    try code.append(allocator, encode.fmv_w_x(fr, scratch_reg));
+                    const src = try floatBitsReg(allocator, &code, bits, false);
+                    try code.append(allocator, encode.fmv_w_x(fr, src));
                     try storeFloat(allocator, &code, alloc, float_spill_base, result, inst_pos, false, fr);
                 },
                 .fconst128 => |val| {
@@ -8406,10 +8537,9 @@ test "selects a float constant" {
     const code = try selectFunction(std.testing.allocator, &func);
     defer std.testing.allocator.free(code);
 
-    // 1.5f == 0x3FC00000.  lui x6, 0x3FC00, then addi x6, x6, 0, then fmv.w.x ft0, x6.
+    // 1.5f == 0x3FC00000.  lui x6, 0x3FC00, then fmv.w.x ft0, x6. The low 12 bits are zero, so no addi.
     try std.testing.expectEqualSlices(u32, &.{
         encode.lui(.x6, 0x3FC00),
-        encode.addi(.x6, .x6, 0),
         encode.fmv_w_x(.f0, .x6),
         encode.fmv_s(.f10, .f0), // fmv.s fa0, ft0
         encode.jalr(.x0, .x1, 0), // ret
