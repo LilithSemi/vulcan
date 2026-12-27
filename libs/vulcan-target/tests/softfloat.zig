@@ -373,3 +373,62 @@ test "sqrtsf2 matches host f32 square root" {
     try testing.expectEqual(@as(u32, 0x4040_0000), f(0x4110_0000));
     try testing.expectEqual(@as(u32, 0x2000_0000), f(0x0080_0000));
 }
+
+/// Round half to even. Only an exact tie differs from `@round`.
+fn roundEven(x: f32) f32 {
+    const r = @round(x);
+    if (@abs(r - x) != 0.5) return r;
+    return 2.0 * @round(x * 0.5);
+}
+
+const round_edges = [_]f32{
+    0.5,     -0.5,     1.5,     -1.5,     2.5,     -2.5,     3.5,        0.49999997,
+    -0.4999, 0.50001,  0.99999, -0.99999, 1.0,     -1.0,     8388607.5,  -8388607.5,
+    8388608, 16777215, 1e30,    -1e30,    1e-30,   -1e-30,   4194303.75, -4194304.25,
+    1e-45,   -1e-45,   65536.5, -65537.5, 123.456, -123.456, 0.75,       -0.25,
+};
+
+fn checkRound(routine: Routine, comptime reference_fn: fn (f32) f32) !void {
+    if (!hasJit()) return error.SkipZigTest;
+    var module = try jitRoutine(routine);
+    defer module.deinit();
+    const f = entryOf(&module, *const fn (u32) callconv(.c) u32, routine);
+    for (round_edges) |x| {
+        const bits: u32 = @bitCast(x);
+        try expectF32(reference_fn(x), f(bits), .{ bits, 0 });
+    }
+    var prng: std.Random.DefaultPrng = .init(0x7041);
+    var count: usize = 0;
+    while (count < edges32.len + random_count) : (count += 1) {
+        const bits = if (count < edges32.len) edges32[count] else randomF32(prng.random());
+        try expectF32(reference_fn(f32Of(bits)), f(bits), .{ bits, 0 });
+    }
+}
+
+fn floorRef(x: f32) f32 {
+    return @floor(x);
+}
+
+fn ceilRef(x: f32) f32 {
+    return @ceil(x);
+}
+
+fn truncRef(x: f32) f32 {
+    return @trunc(x);
+}
+
+test "floorf matches host f32 floor" {
+    try checkRound(.floorf, floorRef);
+}
+
+test "ceilf matches host f32 ceil" {
+    try checkRound(.ceilf, ceilRef);
+}
+
+test "truncf matches host f32 trunc" {
+    try checkRound(.truncf, truncRef);
+}
+
+test "roundevenf rounds ties to even" {
+    try checkRound(.roundevenf, roundEven);
+}

@@ -79,6 +79,14 @@ pub const Routine = enum {
     truncdfsf2,
     /// `(a: i32) i32`
     sqrtsf2,
+    /// `(a: i32) i32`, rounds toward negative infinity to an integral value.
+    floorf,
+    /// `(a: i32) i32`, rounds toward positive infinity to an integral value.
+    ceilf,
+    /// `(a: i32) i32`, rounds toward zero to an integral value.
+    truncf,
+    /// `(a: i32) i32`, rounds to the nearest integral value, ties to even.
+    roundevenf,
 
     /// The symbol name. The slice has static lifetime.
     pub fn symbol(self: Routine) []const u8 {
@@ -117,6 +125,10 @@ pub const Routine = enum {
             .extendsfdf2,
             .truncdfsf2,
             .sqrtsf2,
+            .floorf,
+            .ceilf,
+            .truncf,
+            .roundevenf,
             => &.{},
         };
     }
@@ -162,6 +174,10 @@ pub fn build(allocator: std.mem.Allocator, routine: Routine) Error!Function {
         .extendsfdf2 => try genExtend(&g),
         .truncdfsf2 => try genTrunc(&g),
         .sqrtsf2 => try genSqrt(&g),
+        .floorf => try genRound(&g, .floor),
+        .ceilf => try genRound(&g, .ceil),
+        .truncf => try genRound(&g, .trunc),
+        .roundevenf => try genRound(&g, .nearest),
     }
     return func;
 }
@@ -174,11 +190,11 @@ pub const LowerError = Error || error{Unsupported};
 
 /// Rewrite `func` for `Floats.soft`, so no value keeps a float type. An f32 becomes an
 /// `i32` and an f64 an `i64`, parameters and results included. f32 arithmetic, compares,
-/// conversions and sqrt become calls to the routines here. Constants, loads, stores,
-/// selects and moves keep their bits. f64 only converts to and from f32.
+/// conversions, sqrt and rounding become calls to the routines here. Constants, loads,
+/// stores, selects and moves keep their bits. f64 only converts to and from f32.
 ///
-/// Returns `error.Unsupported` for f16, f128, a float in a vector or aggregate, other f64
-/// arithmetic, and float rounding ops. `func` is then partly rewritten, so run this on a copy.
+/// Returns `error.Unsupported` for f16, f128, a float in a vector or aggregate, and other
+/// f64 math. `func` is then partly rewritten, so run this on a copy.
 pub fn lower(allocator: std.mem.Allocator, func: *Function) LowerError!void {
     for (0..func.valueCount()) |i| {
         const ty = func.valueType(@fromBackingInt(@intCast(i)));
@@ -329,16 +345,20 @@ fn lowerInst(
                 func.opcodeMut(inst).* = .{ .convert = .{ .value = u.value } };
                 return false;
             },
-            .sqrt => {
+            .sqrt, .ceil, .floor, .trunc, .nearest => {
                 const kind = floatOf(func, u.value) orelse return false;
                 if (kind != .f32) return error.Unsupported;
-                const call = try emitCall(allocator, func, order, .sqrtsf2, func.valueType(result.?), &.{u.value});
+                const routine: Routine = switch (u.op) {
+                    .sqrt => .sqrtsf2,
+                    .ceil => .ceilf,
+                    .floor => .floorf,
+                    .trunc => .truncf,
+                    .nearest => .roundevenf,
+                    .reinterpret => unreachable,
+                };
+                const call = try emitCall(allocator, func, order, routine, func.valueType(result.?), &.{u.value});
                 func.replaceAllUses(result.?, call);
                 return true;
-            },
-            .ceil, .floor, .trunc, .nearest => {
-                if (floatOf(func, u.value) != null) return error.Unsupported;
-                return false;
             },
         },
         .call => |c| return rejectFloatPieces(c.ret_regs, c.ret_pieces),
@@ -928,6 +948,54 @@ fn genSqrt(g: *Gen) Error!void {
     try g.ret(try roundPack(g, try g.k(0), exp, sig));
 }
 
+/// Round to an integral value in the direction of `mode`. Zeros, infinities and values
+/// of magnitude 2^23 or more are already integral and come back unchanged.
+fn genRound(g: *Gen, mode: function.UnaryOp) Error!void {
+    g.ret_t = g.i32_t;
+    const x = try g.bits32(try g.param(g.i32_t));
+    try g.retIf(try g.isNan(x), try g.k(qnan_bits));
+    const ef = try g.opk(.shr, try g.opk(.bit_and, x, abs_mask), 23);
+    try g.retIf(try g.cmpk(.ge, ef, 150), x);
+    const ax = try g.opk(.bit_and, x, abs_mask);
+    try g.retIf(try g.cmpk(.eq, ax, 0), x);
+    const sign = try g.opk(.bit_and, x, sign_bit);
+    const neg = try g.cmpk(.ne, sign, 0);
+    // Below 1 the result is a signed zero or a signed one.
+    const one = try g.opk(.bit_or, sign, 0x3F80_0000);
+    const small = switch (mode) {
+        .floor => try g.sel(neg, one, sign),
+        .ceil => try g.sel(neg, sign, one),
+        .trunc => sign,
+        .nearest => try g.sel(try g.cmpk(.gt, ax, 0x3F00_0000), one, sign),
+        .reinterpret, .sqrt => unreachable,
+    };
+    try g.retIf(try g.cmpk(.lt, ef, 127), small);
+
+    // The low `150 - ef` bits, 1 to 23 of them, hold the fraction. `unit` is the last
+    // integral bit. Adding it to the magnitude can carry into the exponent field, which
+    // gives the next power of two.
+    const unit = try g.op(.shl, try g.k(1), try g.op(.sub, try g.k(150), ef));
+    const mask = try g.opk(.sub, unit, 1);
+    const frac = try g.op(.bit_and, x, mask);
+    const base = try g.op(.bit_and, x, try g.opk(.bit_xor, mask, 0xFFFF_FFFF));
+    const inexact = try g.cmpk(.ne, frac, 0);
+    const up = switch (mode) {
+        .floor => try g.both(neg, inexact),
+        .ceil => try g.both(try g.cmpk(.eq, sign, 0), inexact),
+        .trunc => {
+            try g.ret(base);
+            return;
+        },
+        .nearest => blk: {
+            const half = try g.opk(.shr, unit, 1);
+            const odd = try g.cmpk(.ne, try g.op(.bit_and, x, unit), 0);
+            break :blk try g.either(try g.cmp(.gt, frac, half), try g.both(try g.cmp(.eq, frac, half), odd));
+        },
+        .reinterpret, .sqrt => unreachable,
+    };
+    try g.ret(try g.sel(up, try g.op(.add, base, unit), base));
+}
+
 const testing = std.testing;
 const verify = @import("verify.zig");
 
@@ -1013,6 +1081,30 @@ test "lower turns f32 arithmetic into routine calls and f32 values into i32" {
     try testing.expectEqualStrings("__vulcan_addsf3", calls[0]);
     try testing.expectEqualStrings("__vulcan_mulsf3", calls[1]);
     try testing.expectEqualStrings("__vulcan_sqrtsf2", calls[2]);
+    var diags = try verify.verify(testing.allocator, &f, .low);
+    defer diags.deinit();
+    try testing.expect(diags.ok());
+}
+
+test "lower turns f32 rounding into routine calls" {
+    var f = Function.init(testing.allocator);
+    defer f.deinit();
+    const t = try f.types.intern(.{ .float = .f32 });
+    const b = try f.appendBlock();
+    var v = try f.appendBlockParam(b, t);
+    for ([_]function.UnaryOp{ .floor, .ceil, .trunc, .nearest }) |op| {
+        v = try f.appendInst(b, t, .{ .unary = .{ .op = op, .value = v } });
+    }
+    f.setTerminator(b, .{ .ret = function.Ret.one(v) });
+    try lower(testing.allocator, &f);
+    try expectNoFloatTypes(&f);
+    var names: [8][]const u8 = undefined;
+    const calls = callNames(&f, &names);
+    try testing.expectEqual(@as(usize, 4), calls.len);
+    try testing.expectEqualStrings("__vulcan_floorf", calls[0]);
+    try testing.expectEqualStrings("__vulcan_ceilf", calls[1]);
+    try testing.expectEqualStrings("__vulcan_truncf", calls[2]);
+    try testing.expectEqualStrings("__vulcan_roundevenf", calls[3]);
     var diags = try verify.verify(testing.allocator, &f, .low);
     defer diags.deinit();
     try testing.expect(diags.ok());
@@ -1107,7 +1199,7 @@ test "lower drops a reinterpret between f32 and its carrier and keeps an f64 rou
 }
 
 test "lower returns Unsupported for float work the routines do not cover" {
-    const Shape = enum { f64_add, f16_value, f128_value, vector, floor, f64_from_int };
+    const Shape = enum { f64_add, f16_value, f128_value, vector, f64_floor, f64_from_int };
     for (std.enums.values(Shape)) |shape| {
         var f = Function.init(testing.allocator);
         defer f.deinit();
@@ -1124,8 +1216,8 @@ test "lower returns Unsupported for float work the routines do not cover" {
                 const elem = try f.types.intern(.{ .float = .f32 });
                 break :blk try f.appendBlockParam(b, try f.types.intern(.{ .vector = .{ .elem = elem, .len = 4 } }));
             },
-            .floor => blk: {
-                const t = try f.types.intern(.{ .float = .f32 });
+            .f64_floor => blk: {
+                const t = try f.types.intern(.{ .float = .f64 });
                 const x = try f.appendBlockParam(b, t);
                 break :blk try f.appendInst(b, t, .{ .unary = .{ .op = .floor, .value = x } });
             },

@@ -135,14 +135,14 @@ const Builder = struct {
     }
 };
 
-const Shape = enum { add, sub, mul, div, dot3, div_chain, sqrt, neg, abs, max, compares, int_trip, f64_trip, from_u32, to_u32, memory, call, sum12 };
+const Shape = enum { add, sub, mul, div, dot3, div_chain, sqrt, floor, ceil, trunc, nearest, fract, neg, abs, max, compares, int_trip, f64_trip, from_u32, to_u32, memory, call, sum12 };
 
 fn arity(shape: Shape) usize {
     return switch (shape) {
         .add, .sub, .mul, .div, .max, .compares, .call => 2,
         .dot3 => 6,
         .div_chain => 4,
-        .sqrt, .neg, .abs, .int_trip, .f64_trip, .from_u32, .to_u32, .memory => 1,
+        .sqrt, .floor, .ceil, .trunc, .nearest, .fract, .neg, .abs, .int_trip, .f64_trip, .from_u32, .to_u32, .memory => 1,
         .sum12 => 12,
     };
 }
@@ -157,6 +157,11 @@ fn reference(shape: Shape, a: []const f32) u32 {
         .dot3 => a[0] * a[3] + a[1] * a[4] + a[2] * a[5],
         .div_chain => a[0] / a[1] / a[2] / a[3],
         .sqrt => @sqrt(a[0]),
+        .floor => @floor(a[0]),
+        .ceil => @ceil(a[0]),
+        .trunc => @trunc(a[0]),
+        .nearest => roundEven(a[0]),
+        .fract => a[0] - @floor(a[0]),
         .neg => 0.0 - a[0],
         // A select moves its operand bits unchanged, a NaN payload included.
         .abs => return if (a[0] < 0.0) reference(.neg, a) else @bitCast(a[0]),
@@ -180,6 +185,13 @@ fn reference(shape: Shape, a: []const f32) u32 {
         },
     };
     return if (std.math.isNan(r)) canonical_nan else @bitCast(r);
+}
+
+/// Round half to even. Only an exact tie differs from `@round`.
+fn roundEven(x: f32) f32 {
+    const r = @round(x);
+    if (@abs(r - x) != 0.5) return r;
+    return 2.0 * @round(x * 0.5);
 }
 
 fn fcvtW(x: f32) i32 {
@@ -225,6 +237,11 @@ fn buildShape(shape: Shape) !Builder {
         },
         .div_chain => try b.arith(.div, try b.arith(.div, try b.arith(.div, p[0], p[1]), p[2]), p[3]),
         .sqrt => try b.inst(b.f32_t, .{ .unary = .{ .op = .sqrt, .value = p[0] } }),
+        .floor => try b.inst(b.f32_t, .{ .unary = .{ .op = .floor, .value = p[0] } }),
+        .ceil => try b.inst(b.f32_t, .{ .unary = .{ .op = .ceil, .value = p[0] } }),
+        .trunc => try b.inst(b.f32_t, .{ .unary = .{ .op = .trunc, .value = p[0] } }),
+        .nearest => try b.inst(b.f32_t, .{ .unary = .{ .op = .nearest, .value = p[0] } }),
+        .fract => try b.arith(.sub, p[0], try b.inst(b.f32_t, .{ .unary = .{ .op = .floor, .value = p[0] } })),
         .neg => try b.arith(.sub, try b.fconst(0.0), p[0]),
         .abs => blk: {
             const zero = try b.fconst(0.0);
@@ -319,7 +336,8 @@ fn buildDriver(shape: Shape, inputs: []const []const u32) !Builder {
 
 const samples = [_]f32{
     0.0,   -0.0,   1.0,     -1.5,              3.25,               0.1,     7.0,   -2.5e-3,
-    1e-40, 3.4e38, -3.0e38, std.math.inf(f32), -std.math.inf(f32), 65536.5, -1e10,
+    1e-40, 3.4e38, -3.0e38, std.math.inf(f32), -std.math.inf(f32), 65536.5, -1e10, 2.5,
+    -0.5,
 };
 
 fn sampleBits(i: usize) u32 {
@@ -417,6 +435,26 @@ test "soft floats: division chain" {
 
 test "soft floats: sqrt" {
     try runShape(.sqrt);
+}
+
+test "soft floats: floor" {
+    try runShape(.floor);
+}
+
+test "soft floats: ceil" {
+    try runShape(.ceil);
+}
+
+test "soft floats: trunc" {
+    try runShape(.trunc);
+}
+
+test "soft floats: round to nearest even" {
+    try runShape(.nearest);
+}
+
+test "soft floats: fract as x - floor(x)" {
+    try runShape(.fract);
 }
 
 test "soft floats: negate as 0 - x" {

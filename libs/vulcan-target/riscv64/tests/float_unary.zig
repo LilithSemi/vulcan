@@ -317,10 +317,10 @@ test "riscv64 soft float: math the routines do not cover stays Unsupported" {
     inline for (.{ UnaryOp.floor, UnaryOp.ceil, UnaryOp.trunc, UnaryOp.nearest }) |op| {
         var func = Function.init(testing.allocator);
         defer func.deinit();
-        const f32_t = try floatType(&func, f32);
+        const f64_t = try floatType(&func, f64);
         const block = try func.appendBlock();
-        const x = try func.appendBlockParam(block, f32_t);
-        const y = try func.appendInst(block, f32_t, .{ .unary = .{ .op = op, .value = x } });
+        const x = try func.appendBlockParam(block, f64_t);
+        const y = try func.appendInst(block, f64_t, .{ .unary = .{ .op = op, .value = x } });
         func.setTerminator(block, .{ .ret = ir.function.Ret.one(y) });
         try testing.expectError(error.Unsupported, harness.compileFuncWithCaps(testing.allocator, &func, .{ .floats = .soft }));
     }
