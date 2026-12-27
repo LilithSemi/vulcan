@@ -768,6 +768,14 @@ fn reloadInt(allocator: std.mem.Allocator, code: *std.ArrayList(u32), alloc: *co
     }
 }
 
+/// Store `rd` to the slot of a spilled integer result. A result in a register needs nothing.
+fn storeIntResult(allocator: std.mem.Allocator, code: *std.ArrayList(u32), spill_base: u32, loc: IntLoc, rd: Reg) std.mem.Allocator.Error!void {
+    switch (loc) {
+        .reg => {},
+        .slot => |slot| try code.append(allocator, encode.sd(rd, .x2, @intCast(spill_base + slot * 8))),
+    }
+}
+
 fn isLiteralZero(func: *const Function, value: Value) bool {
     const def = func.definingInst(value) orelse return false;
     const op = func.opcode(def);
@@ -5537,12 +5545,14 @@ fn emitFrame(allocator: std.mem.Allocator, func: *const Function, caps: ModelCap
                 .alloca => {
                     // The slot address is `sp + offset` into the frame.
                     const result = func.instResult(inst).?;
-                    const rd = switch (intLocationAt(alloc, result, inst_pos)) {
+                    const rd_loc = intLocationAt(alloc, result, inst_pos);
+                    const rd = switch (rd_loc) {
                         .reg => |r| r,
-                        .slot => return error.Unsupported,
+                        .slot => spill_scratch0,
                     };
                     const off = slot_offset.get(result).?;
                     try code.append(allocator, encode.addi(rd, .x2, off));
+                    try storeIntResult(allocator, &code, spill_base, rd_loc, rd);
                 },
                 .global_addr => |ga| {
                     const rd = switch (intLocationAt(alloc, func.instResult(inst).?, inst_pos)) {
@@ -5924,9 +5934,11 @@ fn emitFrame(allocator: std.mem.Allocator, func: *const Function, caps: ModelCap
                         try code.append(allocator, if (d) encode.fld(rd, base, disp) else encode.flw(rd, base, disp));
                         try storeFloat(allocator, &code, alloc, float_spill_base, result, inst_pos, d, rd);
                     } else {
-                        const rd = switch (intLocationAt(alloc, result, inst_pos)) {
+                        // A spilled result loads into the scratch, then goes to its slot.
+                        const rd_loc = intLocationAt(alloc, result, inst_pos);
+                        const rd = switch (rd_loc) {
                             .reg => |r| r,
-                            .slot => return error.Unsupported,
+                            .slot => spill_scratch0,
                         };
                         const ty = func.valueType(result);
                         const word = isWord(func, ty);
@@ -5941,6 +5953,7 @@ fn emitFrame(allocator: std.mem.Allocator, func: *const Function, caps: ModelCap
                         } else if (word and endianBig(func, .{ .value = result })) {
                             return error.Unsupported; // sub-word byte-swap not yet handled
                         }
+                        try storeIntResult(allocator, &code, spill_base, rd_loc, rd);
                     }
                 },
                 .store => |st| {

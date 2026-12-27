@@ -592,6 +592,153 @@ test "soft floats: a shader with ten f32 inputs and an output buffer" {
     try testing.expectEqual(want, try harness.runModule(testing.io, testing.allocator, &module, &.{}, qemu_no_fpu));
 }
 
+/// `transform(in, out)`: load a column-major mat4 `m` from `in[0..16]` and a vec4 `v` from
+/// `in[16..20]`, then write `m * v` to `out[0..4]` and the sum of all of `m` to `out[4]`.
+/// All 20 loads come first, so under soft floats most loaded values spill.
+fn buildTransform() !Builder {
+    var b = try Builder.init();
+    errdefer b.func.deinit();
+    const in = try b.param(b.ptr_t);
+    const out = try b.param(b.ptr_t);
+    var x: [20]Value = undefined;
+    for (&x, 0..) |*v, i| {
+        const at = if (i == 0) in else try b.inst(b.ptr_t, .{ .arith_imm = .{ .op = .add, .lhs = in, .imm = @intCast(i * 4) } });
+        v.* = try b.inst(b.f32_t, .{ .load = .{ .ptr = at } });
+    }
+    var results: [5]Value = undefined;
+    for (0..4) |row| {
+        var acc = try b.arith(.mul, x[row], x[16]);
+        for (1..4) |col| acc = try b.arith(.add, acc, try b.arith(.mul, x[col * 4 + row], x[16 + col]));
+        results[row] = acc;
+    }
+    results[4] = x[0];
+    for (x[1..16]) |v| results[4] = try b.arith(.add, results[4], v);
+    for (results, 0..) |r, i| {
+        const at = if (i == 0) out else try b.inst(b.ptr_t, .{ .arith_imm = .{ .op = .add, .lhs = out, .imm = @intCast(i * 4) } });
+        try b.func.appendStore(b.block, r, at);
+    }
+    b.func.setTerminator(b.block, .{ .ret = ir.function.Ret.none() });
+    return b;
+}
+
+fn transformReference(in: [20]f32) [5]u32 {
+    var out: [5]u32 = undefined;
+    for (0..4) |row| {
+        var acc = in[row] * in[16];
+        for (1..4) |col| acc = acc + in[col * 4 + row] * in[16 + col];
+        out[row] = @bitCast(acc);
+    }
+    var sum = in[0];
+    for (in[1..16]) |v| sum = sum + v;
+    out[4] = @bitCast(sum);
+    return out;
+}
+
+/// `main()`: store `in` to a buffer, call "transform", and fold the 5 result words.
+fn runTransform(floats: ir.softfloat.Floats, backend: harness.Backend) !void {
+    var in: [20]f32 = undefined;
+    for (&in, 0..) |*v, i| v.* = 0.375 * @as(f32, @floatFromInt(i)) - 1.25 + @as(f32, @floatFromInt(i % 3)) * 1e-3;
+    in[5] = 1e30;
+    in[18] = -0.0;
+
+    var f = try buildTransform();
+    defer f.func.deinit();
+    var main = try Builder.init();
+    defer main.func.deinit();
+    const slot_t = try main.func.types.intern(.{ .array = .{ .len = 10, .elem = main.i64_t } });
+    const in_buf = try main.inst(main.ptr_t, .{ .alloca = .{ .elem = slot_t } });
+    const out_buf = try main.inst(main.ptr_t, .{ .alloca = .{ .elem = slot_t } });
+    for (in, 0..) |v, i| {
+        const at = if (i == 0) in_buf else try main.inst(main.ptr_t, .{ .arith_imm = .{ .op = .add, .lhs = in_buf, .imm = @intCast(i * 4) } });
+        const word = try main.inst(main.u32_t, .{ .iconst = @as(u32, @bitCast(v)) });
+        try main.func.appendStore(main.block, word, at);
+    }
+    try main.func.appendVoidCall(main.block, "transform", &.{ in_buf, out_buf });
+    var acc = try main.inst(main.i64_t, .{ .iconst = 0 });
+    const k31 = try main.inst(main.i64_t, .{ .iconst = 31 });
+    var want: i64 = 0;
+    for (transformReference(in), 0..) |bits, i| {
+        const at = if (i == 0) out_buf else try main.inst(main.ptr_t, .{ .arith_imm = .{ .op = .add, .lhs = out_buf, .imm = @intCast(i * 4) } });
+        const word = try main.inst(main.u32_t, .{ .load = .{ .ptr = at } });
+        acc = try main.arith(.add, try main.arith(.mul, acc, k31), try main.convert(main.i64_t, word));
+        want = want *% 31 +% @as(i64, bits);
+    }
+    main.ret(acc);
+
+    var module: link.Module = .{ .floats = floats };
+    defer module.deinit(testing.allocator);
+    try module.addFunction(testing.allocator, "main", &main.func);
+    try module.addFunction(testing.allocator, "transform", &f.func);
+    if (floats == .soft) {
+        var linked = try link.compileModule(testing.allocator, &module);
+        defer linked.deinit(testing.allocator);
+        try expectIntegerOnly(linked.code);
+    }
+    try testing.expectEqual(want, try harness.runModule(testing.io, testing.allocator, &module, &.{}, backend));
+}
+
+test "soft floats: a mat4 times vec4 with 20 loaded f32 values that spill" {
+    try runTransform(.soft, qemu_no_fpu);
+}
+
+test "soft floats: the mat4 times vec4 gives the same result with hard floats" {
+    try runTransform(.hard, harness.qemu_user);
+}
+
+test "soft floats: a call takes twelve f32 values that were live across other calls" {
+    // main(): v[i] = in[i] * 1.5 for 14 inputs, then f(v[0..12]) + v[12] + v[13]. Each multiply
+    // is a call, so the live values outrun the callee-saved registers.
+    var in: [14]f32 = undefined;
+    for (&in, 0..) |*v, i| v.* = 0.625 * @as(f32, @floatFromInt(i)) - 3.0;
+    var f = try buildShape(.sum12);
+    defer f.func.deinit();
+    var main = try Builder.init();
+    defer main.func.deinit();
+    var v: [14]Value = undefined;
+    const scale = try main.fconst(1.5);
+    for (&v, in) |*value, x| value.* = try main.arith(.mul, try main.fconst(x), scale);
+    const sum = try main.func.appendCall(main.block, main.f32_t, "f", v[0..12]);
+    const r = try main.arith(.add, try main.arith(.add, sum, v[12]), v[13]);
+    const bits = try main.inst(main.u32_t, .{ .unary = .{ .op = .reinterpret, .value = r } });
+    main.ret(try main.convert(main.i64_t, bits));
+
+    var scaled: [14]f32 = undefined;
+    for (&scaled, in) |*s, x| s.* = x * 1.5;
+    const want: u32 = @bitCast(@as(f32, @bitCast(reference(.sum12, scaled[0..12]))) + scaled[12] + scaled[13]);
+
+    var module = try softModule(&.{ .{ "main", &main.func }, .{ "f", &f.func } });
+    defer module.deinit(testing.allocator);
+    var linked = try link.compileModule(testing.allocator, &module);
+    defer linked.deinit(testing.allocator);
+    try expectIntegerOnly(linked.code);
+    try testing.expectEqual(@as(i64, want), try harness.runModule(testing.io, testing.allocator, &module, &.{}, qemu_no_fpu));
+}
+
+test "soft floats: stack variables whose addresses spill" {
+    // main(): 16 stack variables, then p[i] = in[i] * 1.5, then the sum of every p[i] in
+    // order. The multiplies are calls, so most of the 16 addresses spill where they are made.
+    const count = 16;
+    var in: [count]f32 = undefined;
+    for (&in, 0..) |*v, i| v.* = 0.75 * @as(f32, @floatFromInt(i)) - 4.5;
+    var main = try Builder.init();
+    defer main.func.deinit();
+    const slot_t = try main.func.types.intern(.{ .array = .{ .len = 1, .elem = main.i64_t } });
+    var p: [count]Value = undefined;
+    for (&p) |*ptr| ptr.* = try main.inst(main.ptr_t, .{ .alloca = .{ .elem = slot_t } });
+    const scale = try main.fconst(1.5);
+    for (p, in) |ptr, x| try main.func.appendStore(main.block, try main.arith(.mul, try main.fconst(x), scale), ptr);
+    var acc = try main.fconst(0.0);
+    for (p) |ptr| acc = try main.arith(.add, acc, try main.inst(main.f32_t, .{ .load = .{ .ptr = ptr } }));
+    const bits = try main.inst(main.u32_t, .{ .unary = .{ .op = .reinterpret, .value = acc } });
+    main.ret(try main.convert(main.i64_t, bits));
+
+    var want: f32 = 0.0;
+    for (in) |x| want = want + x * 1.5;
+    var module = try softModule(&.{.{ "main", &main.func }});
+    defer module.deinit(testing.allocator);
+    try testing.expectEqual(@as(i64, @as(u32, @bitCast(want))), try harness.runModule(testing.io, testing.allocator, &module, &.{}, qemu_no_fpu));
+}
+
 test "soft floats: the module holds exactly the routines its code reaches" {
     var f = try buildShape(.sub);
     defer f.func.deinit();
