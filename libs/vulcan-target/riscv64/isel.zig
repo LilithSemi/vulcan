@@ -11,6 +11,7 @@ const schedule = @import("schedule.zig");
 const layout = @import("vulcan-opt").layout;
 const loops = @import("vulcan-opt").loops;
 const dce = @import("vulcan-opt").dce;
+const pass = @import("vulcan-opt").pass;
 const dominators = @import("vulcan-opt").dominators;
 const mm = @import("vulcan-opt").microarch;
 const wimmer = @import("../wimmer.zig");
@@ -685,6 +686,51 @@ fn rematerializeFloatConstants(allocator: std.mem.Allocator, func: *Function, re
         const at = std.mem.indexOfScalar(ir.function.Inst, list.items, func.definingInst(c).?).?;
         _ = list.orderedRemove(at);
     }
+}
+
+/// Remove each pure instruction and each stack slot load that nothing reads, such as an index that
+/// an address fold replaced or a vector lane that a frontend loads and never uses.
+fn dropDeadCode(allocator: std.mem.Allocator, func: *Function) Error!void {
+    const uses = try allocator.alloc(u32, func.valueCount());
+    defer allocator.free(uses);
+    dce.countUses(func, uses);
+    for (0..func.blockCount()) |bi| {
+        const list = func.blockInstsMut(@fromBackingInt(@intCast(bi)));
+        var w: usize = 0;
+        for (list.items) |inst| {
+            const dead = switch (func.opcode(inst)) {
+                .load => |l| !l.@"volatile" and l.mask == null and
+                    uses[@backingInt(func.instResult(inst).?)] == 0 and isStackAddress(func, l.ptr),
+                else => false,
+            };
+            if (dead) continue;
+            list.items[w] = inst;
+            w += 1;
+        }
+        list.shrinkRetainingCapacity(w);
+    }
+    _ = try pass.run(allocator, func, &.{dce.pass_def});
+}
+
+/// Whether `ptr` is an `alloca` slot plus offsets.
+fn isStackAddress(func: *const Function, ptr: Value) bool {
+    var v = ptr;
+    for (0..8) |_| {
+        const def = func.definingInst(v) orelse return false;
+        switch (func.opcode(def)) {
+            .alloca => return true,
+            .arith_imm => |a| {
+                if (a.op != .add) return false;
+                v = a.lhs;
+            },
+            .arith => |a| {
+                if (a.op != .add) return false;
+                v = if (func.types.type_kind(func.valueType(a.lhs)) == .ptr) a.lhs else a.rhs;
+            },
+            else => return false,
+        }
+    }
+    return false;
 }
 
 fn inForeignLoop(li: *const loops.LoopInfo, block: usize, def: u32) bool {
@@ -4547,6 +4593,7 @@ fn compileFunctionInternal(allocator: std.mem.Allocator, func: *const Function, 
     var fold = try addrfold.analyze(allocator, &work, {}, riscv64FoldOffset);
     defer fold.deinit(allocator);
     applyFoldRewriteRiscv(&work, &fold);
+    try dropDeadCode(allocator, &work);
 
     // Leaf functions can reuse the incoming argument registers after their
     // values die. Prefer them for compressed operations and fewer saves.
