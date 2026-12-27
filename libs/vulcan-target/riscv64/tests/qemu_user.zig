@@ -13,9 +13,9 @@ const isel = @import("../isel.zig");
 
 const Function = ir.function.Function;
 
-const low_float_pressure_lanes = 24;
+const low_float_pressure_lanes = 32;
 const select_pressure_lanes = 20;
-const reinterpret_pressure_lanes = 24;
+const reinterpret_pressure_lanes = 32;
 
 fn buildLowFloatSpillPressure(func: *Function) !void {
     const u8_t = try func.types.intern(.{ .int = .{ .signedness = .unsigned, .bits = 8 } });
@@ -53,7 +53,7 @@ fn buildLowFloatSpillPressure(func: *Function) !void {
     var reinterpret_floats: [reinterpret_pressure_lanes]ir.function.Value = undefined;
     for (&reinterpret_floats, reinterpret_sources) |*value, source| value.* = try func.appendInst(block, f32_t, .{ .unary = .{ .op = .reinterpret, .value = source } });
 
-    // Keep more decoded floats live than the 22-register scalar-float pool. Encoding starts only
+    // Keep more decoded floats live than the 30-register scalar-float pool. Encoding starts only
     // after all decodes, so both reinterpret directions encounter real float and integer pressure.
     var decoded: [low_float_pressure_lanes]ir.function.Value = undefined;
     for (&decoded, payloads) |*value, payload| value.* = try func.appendInst(block, f32_t, .{ .decode_low_float = .{ .format = .f8_e4m3, .value = payload } });

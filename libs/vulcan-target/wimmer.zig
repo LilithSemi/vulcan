@@ -79,6 +79,10 @@ pub const RegClass = struct {
     // clobber of a register in this set, so it may stay resident across the call. Empty (the default)
     // means every clobber destroys every value, byte-identical to the prior behavior.
     narrow_preserved: []const u16 = &.{},
+    // OPTIONAL. When true, a value takes the lowest register outside `callee_saved` that stays free
+    // for its whole lifetime, before the one free the longest. A leaf function then saves no register
+    // it does not need. False keeps the allocator byte-identical.
+    prefer_caller_saved: bool = false,
 };
 
 /// A per-class set of register indices clobbered at some point. Used by `CallSite`.
@@ -1156,6 +1160,11 @@ fn containsReg(set: []const u16, reg: u16) bool {
     return false;
 }
 
+fn spanTouches(set: []const u16, base: usize, regs: u16) bool {
+    for (base..base + regs) |r| if (containsReg(set, @intCast(r))) return true;
+    return false;
+}
+
 /// The register width value `v` occupies, from the backend's optional `regWidth` hook. A backend
 /// that does not supply the hook gets one register at any index, which is what every backend but
 /// NVIDIA needs.
@@ -1400,6 +1409,17 @@ fn tryAllocateFreeReg(
         if (spanPlaceable(&is_candidate, null, limit, h, current.regs, current.reg_align) and
             spanMin(&free_until, h, current.regs) >= current.end()) chosen = h;
     };
+    if (chosen == null and class.prefer_caller_saved) {
+        for (0..limit) |b| {
+            if (!spanPlaceable(&is_candidate, null, limit, b, current.regs, current.reg_align)) continue;
+            if (std.mem.indexOfScalar(u16, avoid, @intCast(b)) != null) continue;
+            if (spanTouches(class.callee_saved, b, current.regs)) continue;
+            if (spanMin(&free_until, b, current.regs) >= current.end()) {
+                chosen = @intCast(b);
+                break;
+            }
+        }
+    }
     if (chosen == null and desc.prefer_low_registers) {
         for (0..limit) |b| {
             if (!spanPlaceable(&is_candidate, null, limit, b, current.regs, current.reg_align)) continue;

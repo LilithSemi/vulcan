@@ -2923,10 +2923,10 @@ fn regIndexSliceCat(allocator: std.mem.Allocator, comptime RegT: type, a: []cons
 /// for a register nothing can occupy. `false` (every non-f16 caller, and any Zfh-native caller once
 /// one exists) is byte-identical to before this parameter existed: class 0 uses the full `temp_regs`.
 pub fn riscv64RegDescription(allocator: std.mem.Allocator, func: *const Function, vpu: bool, uses_f16: bool) Error!wimmer.RegDescription {
-    return regDescription(allocator, func, vpu, uses_f16, false);
+    return regDescription(allocator, func, vpu, uses_f16, false, false);
 }
 
-fn regDescription(allocator: std.mem.Allocator, func: *const Function, vpu: bool, uses_f16: bool, reuse_args: bool) Error!wimmer.RegDescription {
+fn regDescription(allocator: std.mem.Allocator, func: *const Function, vpu: bool, uses_f16: bool, reuse_args: bool, float_args: bool) Error!wimmer.RegDescription {
     // --- Class 0 (int): caller-saved temps x5/x7[/x28..x31 unless f16 shrinks them] + callee-saved
     // x9/x18..x27. ---
     const int_temps: []const Reg = if (uses_f16) &temp_regs_f16 else &temp_regs;
@@ -2944,9 +2944,12 @@ fn regDescription(allocator: std.mem.Allocator, func: *const Function, vpu: bool
     const float_alloc = if (vpu)
         try regIndexSlice(allocator, FReg, &float_temp_regs_vpu)
     else blk: {
-        const out = try allocator.alloc(u16, float_temp_regs.len + float_saved_regs.len);
+        // A leaf function can also use the float argument registers, before any callee-saved one.
+        const fargs: []const FReg = if (float_args) &float_arg_regs else &.{};
+        const out = try allocator.alloc(u16, float_temp_regs.len + fargs.len + float_saved_regs.len);
         for (float_temp_regs, 0..) |r, i| out[i] = @backingInt(r);
-        for (float_saved_regs, 0..) |r, i| out[float_temp_regs.len + i] = @backingInt(r);
+        for (fargs, 0..) |r, i| out[float_temp_regs.len + i] = @backingInt(r);
+        for (float_saved_regs, 0..) |r, i| out[float_temp_regs.len + fargs.len + i] = @backingInt(r);
         break :blk out;
     };
     errdefer allocator.free(float_alloc);
@@ -2985,7 +2988,7 @@ fn regDescription(allocator: std.mem.Allocator, func: *const Function, vpu: bool
     const classes = try allocator.alloc(wimmer.RegClass, 5);
     errdefer allocator.free(classes);
     classes[0] = .{ .name = "int", .allocatable = int_alloc, .callee_saved = int_cs, .slot_bytes = 8 };
-    classes[1] = .{ .name = "float", .allocatable = float_alloc, .callee_saved = float_cs, .slot_bytes = 8 };
+    classes[1] = .{ .name = "float", .allocatable = float_alloc, .callee_saved = float_cs, .slot_bytes = 8, .prefer_caller_saved = true };
     classes[2] = .{ .name = "vector", .allocatable = vec_alloc, .callee_saved = vec_cs, .slot_bytes = 16 };
     classes[3] = .{ .name = "vpu_vector", .allocatable = vpu_alloc, .callee_saved = vpu_cs, .slot_bytes = 32 };
     classes[4] = .{ .name = "quad", .allocatable = quad_alloc, .callee_saved = quad_cs, .slot_bytes = 16 };
@@ -4547,8 +4550,10 @@ fn compileFunctionInternal(allocator: std.mem.Allocator, func: *const Function, 
 
     // Leaf functions can reuse the incoming argument registers after their
     // values die. Prefer them for compressed operations and fewer saves.
-    const reuse_args = caps.tune_c906 and !hasCalls(&work);
-    var desc = try regDescription(allocator, &work, caps.vpu, reserve_f16_scratch, reuse_args);
+    const leaf = !hasCalls(&work);
+    const reuse_args = caps.tune_c906 and leaf;
+    const float_args = leaf and !caps.vpu and !functionHasMatmul(&work);
+    var desc = try regDescription(allocator, &work, caps.vpu, reserve_f16_scratch, reuse_args, float_args);
     defer desc.deinit(allocator);
     desc.coalesce_block_params = caps.tune_c906;
     desc.destructive_holes = caps.tune_c906;
@@ -7840,12 +7845,12 @@ test "callee-saved float registers are preserved in the frame" {
     const p0 = try func.appendBlockParam(entry, f32_t);
     const p1 = try func.appendBlockParam(entry, f32_t);
 
-    // Thirteen independent float values, computed while the two entry params are still
-    // live, exceed the ten caller-saved float temporaries (ft10/f30 and ft11/f31 are
-    // reserved as the two float spill scratch registers, out of the allocatable pool), so
-    // callee-saved float registers (fs0=f8, fs1=f9, fs2=f18, fs3=f19, fs4=f20, fs5=f21) are
-    // drawn. No value spills to a stack slot here: the pressure lands entirely in registers.
-    var vals: [13]Value = undefined;
+    // Twenty-one independent float values, computed while the two entry params are still live,
+    // exceed the caller-saved float registers of a leaf function: the ten temporaries and the eight
+    // argument registers (ft10/f30 and ft11/f31 are the float spill scratch registers, out of the
+    // pool). So callee-saved float registers (fs0=f8, fs1=f9, fs2=f18, fs3=f19, fs4=f20) are drawn.
+    // No value spills to a stack slot here: the pressure lands entirely in registers.
+    var vals: [21]Value = undefined;
     for (&vals) |*v| v.* = try func.appendInst(entry, f32_t, .{ .arith = .{ .op = .add, .lhs = p0, .rhs = p1 } });
     var acc = try func.appendInst(entry, f32_t, .{ .arith = .{ .op = .add, .lhs = vals[0], .rhs = vals[1] } });
     for (vals[2..]) |v| acc = try func.appendInst(entry, f32_t, .{ .arith = .{ .op = .add, .lhs = acc, .rhs = v } });
@@ -7854,24 +7859,19 @@ test "callee-saved float registers are preserved in the frame" {
     const code = try selectFunction(std.testing.allocator, &func);
     defer std.testing.allocator.free(code);
 
-    // The frame preserves the callee-saved float registers the shared Wimmer allocator draws under
-    // this pressure (fs0=f8, fs1=f9, fs2=f18, fs3=f19, fs4=f20, fs5=f21) with fsd/fld, restoring them
-    // before the return. Wimmer draws six here where the retired native scan drew four, so the frame
-    // is 48 bytes and the property under test is unchanged: every callee-saved float it uses is saved
-    // in the prologue and restored in the epilogue.
+    // The frame preserves the callee-saved float registers the allocator draws under this pressure
+    // with fsd/fld, and restores them before the return. Five 8-byte saves round up to 48 bytes.
     try std.testing.expectEqual(encode.addi(.x2, .x2, -48), code[0]);
     try std.testing.expectEqual(encode.fsd(.f8, .x2, 0), code[1]);
     try std.testing.expectEqual(encode.fsd(.f9, .x2, 8), code[2]);
     try std.testing.expectEqual(encode.fsd(.f18, .x2, 16), code[3]);
     try std.testing.expectEqual(encode.fsd(.f19, .x2, 24), code[4]);
     try std.testing.expectEqual(encode.fsd(.f20, .x2, 32), code[5]);
-    try std.testing.expectEqual(encode.fsd(.f21, .x2, 40), code[6]);
-    try std.testing.expectEqual(encode.fld(.f8, .x2, 0), code[code.len - 8]);
-    try std.testing.expectEqual(encode.fld(.f9, .x2, 8), code[code.len - 7]);
-    try std.testing.expectEqual(encode.fld(.f18, .x2, 16), code[code.len - 6]);
-    try std.testing.expectEqual(encode.fld(.f19, .x2, 24), code[code.len - 5]);
-    try std.testing.expectEqual(encode.fld(.f20, .x2, 32), code[code.len - 4]);
-    try std.testing.expectEqual(encode.fld(.f21, .x2, 40), code[code.len - 3]);
+    try std.testing.expectEqual(encode.fld(.f8, .x2, 0), code[code.len - 7]);
+    try std.testing.expectEqual(encode.fld(.f9, .x2, 8), code[code.len - 6]);
+    try std.testing.expectEqual(encode.fld(.f18, .x2, 16), code[code.len - 5]);
+    try std.testing.expectEqual(encode.fld(.f19, .x2, 24), code[code.len - 4]);
+    try std.testing.expectEqual(encode.fld(.f20, .x2, 32), code[code.len - 3]);
     try std.testing.expectEqual(encode.addi(.x2, .x2, 48), code[code.len - 2]);
     try std.testing.expectEqual(encode.jalr(.x0, .x1, 0), code[code.len - 1]);
 }

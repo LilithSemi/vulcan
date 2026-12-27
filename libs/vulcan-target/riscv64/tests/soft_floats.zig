@@ -645,8 +645,12 @@ fn buildTransform() !Builder {
     }
     var results: [5]Value = undefined;
     for (0..4) |row| {
-        var acc = try b.arith(.mul, x[row], x[16]);
-        for (1..4) |col| acc = try b.arith(.add, acc, try b.arith(.mul, x[col * 4 + row], x[16 + col]));
+        // All products come before the sums, so no multiply is next to its add and none can
+        // contract to an fmadd, which rounds once and would not match the reference.
+        var products: [4]Value = undefined;
+        for (&products, 0..) |*p, col| p.* = try b.arith(.mul, x[col * 4 + row], x[16 + col]);
+        var acc = products[0];
+        for (products[1..]) |p| acc = try b.arith(.add, acc, p);
         results[row] = acc;
     }
     results[4] = x[0];
