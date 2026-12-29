@@ -95,6 +95,7 @@ const Builder = struct {
     /// input (a block reached before its own memo is installed), where it recovers as an undef zero.
     computing: []bool = &.{},
     undef_zero: []?Value = &.{},
+    zeros: std.ArrayList(Inst) = .empty,
 
     fn deinit(self: *Builder) void {
         self.allocator.free(self.local_end);
@@ -102,6 +103,7 @@ const Builder = struct {
         self.allocator.free(self.entry_memo);
         self.allocator.free(self.computing);
         self.allocator.free(self.undef_zero);
+        self.zeros.deinit(self.allocator);
     }
 
     fn idx(self: *const Builder, slot: usize, block: usize) usize {
@@ -419,6 +421,9 @@ const Builder = struct {
             else => .{ .iconst = 0 },
         };
         const v = try self.func.appendInst(@fromBackingInt(@intCast(0)), ty, op);
+        // The entry block can be under rewrite now, so `rewrite` places the zero afterwards.
+        const list = self.func.blockInstsMut(@fromBackingInt(@intCast(0)));
+        try self.zeros.append(self.allocator, list.pop().?);
         self.undef_zero[slot] = v;
         return v;
     }
@@ -432,7 +437,10 @@ const Builder = struct {
             @memset(current, null); // slot values reset at each block entry, computed lazily
             var kept: std.ArrayList(Inst) = .empty;
             defer kept.deinit(self.allocator);
-            for (self.func.blockInsts(@fromBackingInt(@intCast(bi)))) |inst| {
+            // A copy, because a read of an uninitialized slot appends to the entry block.
+            const insts = try self.allocator.dupe(Inst, self.func.blockInsts(@fromBackingInt(@intCast(bi))));
+            defer self.allocator.free(insts);
+            for (insts) |inst| {
                 switch (self.func.opcode(inst)) {
                     .alloca => {
                         const r = self.func.instResult(inst).?;
@@ -461,6 +469,8 @@ const Builder = struct {
             }
             try self.func.setBlockInsts(@fromBackingInt(@intCast(bi)), kept.items);
         }
+        // Every use must come after the definition, and a use can be in the entry block.
+        try self.func.blockInstsMut(@fromBackingInt(@intCast(0))).insertSlice(self.func.allocator, 0, self.zeros.items);
     }
 };
 
@@ -1265,4 +1275,24 @@ test "mixed integer and float views retain their memory bit interpretation" {
         try testing.expect(!try runOnce(allocator, &func));
         try testing.expectEqual(y, func.terminator(b).?.ret.values[0]);
     }
+}
+
+test "a read before any store gets a zero that is defined before its use" {
+    const allocator = testing.allocator;
+    var func = Function.init(allocator);
+    defer func.deinit();
+    const word = try intTy(&func, 32, .signed);
+    const ptr_t = try func.types.ptrGlobal();
+    const b = try func.appendBlock();
+    const v = try func.appendBlockParam(b, word);
+    const slot = try func.appendInst(b, ptr_t, .{ .alloca = .{ .elem = word } });
+    const old = try func.appendInst(b, word, .{ .load = .{ .ptr = slot } });
+    const mixed = try func.appendInst(b, word, .{ .arith = .{ .op = .bit_or, .lhs = old, .rhs = v } });
+    try func.appendStore(b, mixed, slot);
+    func.setTerminator(b, .{ .ret = ir.function.Ret.one(mixed) });
+
+    try testing.expect(try runOnce(allocator, &func));
+    var diags = try ir.verify.verify(allocator, &func, .low);
+    defer diags.deinit();
+    try testing.expect(diags.ok());
 }
