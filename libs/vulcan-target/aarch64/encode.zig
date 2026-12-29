@@ -221,12 +221,12 @@ fn logicalImmediate(value: u64, wide: bool) ?LogicalImmediate {
     const wanted = value & width_mask;
     if (wanted == 0 or wanted == width_mask) return null;
 
-    var element_width: u7 = 2;
+    var element_width: u8 = 2;
     while (element_width <= width) : (element_width *= 2) {
         const element_mask: u64 = if (element_width == 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(element_width)) - 1;
         const element = wanted & element_mask;
         var replicated: u64 = 0;
-        var offset: u7 = 0;
+        var offset: u8 = 0;
         while (offset < width) : (offset += element_width) replicated |= element << @intCast(offset);
         if (replicated != wanted or element == 0 or element == element_mask) continue;
 
@@ -235,7 +235,7 @@ fn logicalImmediate(value: u64, wide: bool) ?LogicalImmediate {
             const run = (@as(u64, 1) << @intCast(ones)) - 1;
             var rotation: u7 = 0;
             while (rotation < element_width) : (rotation += 1) {
-                if (rotateRight(run, @intCast(rotation), element_width) != element) continue;
+                if (rotateRight(run, @intCast(rotation), @intCast(element_width)) != element) continue;
                 const prefix = ~(@as(u64, element_width) * 2 - 1) & 0x3f;
                 return .{
                     .n = if (element_width == 64) 1 else 0,
@@ -1796,4 +1796,9 @@ test "byte comparison broadcast and reduction encodings" {
     try std.testing.expectEqual(@as(u32, 0x6E228C20), cmeqVecI8(.x0, .x1, .x2));
     try std.testing.expectEqual(@as(u32, 0x4E010C20), dupByteFromGpr(.x0, .x1));
     try std.testing.expectEqual(@as(u32, 0x4E31B820), addv16B(.x0, .x1));
+}
+
+test "andImm rejects a value with no bitmask encoding" {
+    try std.testing.expectEqual(@as(?u32, null), andImm(.x0, .x1, 5, false));
+    try std.testing.expectEqual(@as(?u32, null), andImm(.x0, .x1, 5, true));
 }
