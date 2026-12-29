@@ -543,8 +543,9 @@ fn isStruct4UpdateMove(word: u32, update: Struct4Update) bool {
         @as(u5, @truncate(word >> 16)) == update.temporary;
 }
 
-/// Fuse an adjacent integer `mul` and register `add` when the add consumes the product exactly
-/// once. Physical-register matching after allocation makes this safe without extending the SSA
+/// Fuse an adjacent integer `mul` and register `add` when the add consumes the product once and
+/// overwrites it. Physical-register matching after allocation makes this safe without
+/// extending the SSA
 /// operands' live ranges: `madd` reads the multiply operands and the add's other input together.
 pub fn tryFuseMulAdd(mul_word: u32, add_word: u32) ?u32 {
     const operand_mask: u32 = 0x7FE0FC00;
@@ -557,6 +558,8 @@ pub fn tryFuseMulAdd(mul_word: u32, add_word: u32) ?u32 {
     const add_lhs: u5 = @truncate(add_word >> 5);
     const add_rhs: u5 = @truncate(add_word >> 16);
     if ((add_lhs == product) == (add_rhs == product)) return null;
+    // Only an add that writes over the product proves that no later instruction reads it.
+    if (@as(u5, @truncate(add_word)) != product) return null;
 
     const rd: Reg = @fromBackingInt(@as(u5, @truncate(add_word)));
     const rn: Reg = @fromBackingInt(@as(u5, @truncate(mul_word >> 5)));
@@ -1416,12 +1419,12 @@ test "tryFuse pairs two adjacent consecutive-offset x loads into ldp" {
 test "tryFuseMulAdd combines either add operand orientation" {
     const mul_word = encode.mul(.x4, .x1, .x2);
     try std.testing.expectEqual(
-        encode.madd(.x5, .x1, .x2, .x3, false),
-        tryFuseMulAdd(mul_word, encode.add(.x5, .x4, .x3)).?,
+        encode.madd(.x4, .x1, .x2, .x3, false),
+        tryFuseMulAdd(mul_word, encode.add(.x4, .x4, .x3)).?,
     );
     try std.testing.expectEqual(
-        encode.madd(.x5, .x1, .x2, .x3, false),
-        tryFuseMulAdd(mul_word, encode.add(.x5, .x3, .x4)).?,
+        encode.madd(.x4, .x1, .x2, .x3, false),
+        tryFuseMulAdd(mul_word, encode.add(.x4, .x3, .x4)).?,
     );
 }
 
@@ -1429,6 +1432,11 @@ test "tryFuseMulAdd rejects width mismatch and a doubled product" {
     const mul_word = encode.mul(.x4, .x1, .x2);
     try std.testing.expectEqual(@as(?u32, null), tryFuseMulAdd(mul_word, encode.add64(.x5, .x4, .x3)));
     try std.testing.expectEqual(@as(?u32, null), tryFuseMulAdd(mul_word, encode.add(.x5, .x4, .x4)));
+}
+
+test "tryFuseMulAdd keeps a product that a later instruction can read" {
+    const mul_word = encode.mul(.x4, .x1, .x2);
+    try std.testing.expectEqual(@as(?u32, null), tryFuseMulAdd(mul_word, encode.add(.x5, .x4, .x3)));
 }
 
 test "tryCoalesceResultMove forwards scalar ALU results into the move destination" {
@@ -1612,7 +1620,7 @@ test "pairMemory also fuses multiply-add and remaps side tables" {
     const alloc = std.testing.allocator;
     var words = try wordsFrom(alloc, &.{
         encode.mul(.x4, .x1, .x2),
-        encode.add(.x5, .x4, .x3),
+        encode.add(.x4, .x4, .x3),
         encode.ret(),
     });
     defer words.deinit(alloc);
@@ -1620,7 +1628,7 @@ test "pairMemory also fuses multiply-add and remaps side tables" {
 
     try pairMemory(alloc, &words, &block_start, &.{}, &.{}, &.{});
 
-    try std.testing.expectEqualSlices(u32, &.{ encode.madd(.x5, .x1, .x2, .x3, false), encode.ret() }, words.items);
+    try std.testing.expectEqualSlices(u32, &.{ encode.madd(.x4, .x1, .x2, .x3, false), encode.ret() }, words.items);
 }
 
 test "tryFuse pairs two adjacent consecutive-offset w stores into stp" {
