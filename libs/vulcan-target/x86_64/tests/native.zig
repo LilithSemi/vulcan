@@ -2051,3 +2051,31 @@ test "x86_64 a near branch takes the two-byte form and a far one keeps rel32" {
     try std.testing.expectEqual(@as(i64, 6), f(5, 1));
     try std.testing.expectEqual(expected, f(5, 0));
 }
+
+test "an update through one base keeps a load and a store with different offsets apart" {
+    if (builtin.cpu.arch != .x86_64) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var func = ir.function.Function.init(allocator);
+    defer func.deinit();
+    const ptr_t = try func.types.ptrGlobal();
+    const u64_t = try func.types.intern(.{ .int = .{ .signedness = .unsigned, .bits = 64 } });
+    const block = try func.appendBlock();
+    const base = try func.appendBlockParam(block, ptr_t);
+    const first_at = try func.appendArithImm(block, ptr_t, .add, base, 8);
+    const second_at = try func.appendArithImm(block, ptr_t, .add, base, 16);
+    const out_at = try func.appendArithImm(block, ptr_t, .add, base, 24);
+    const first = try func.appendInst(block, u64_t, .{ .load = .{ .ptr = first_at } });
+    const second = try func.appendInst(block, u64_t, .{ .load = .{ .ptr = second_at } });
+    const mixed = try func.appendInst(block, u64_t, .{ .arith = .{ .op = .bit_xor, .lhs = first, .rhs = second } });
+    try func.appendStore(block, mixed, out_at);
+    func.setTerminator(block, .{ .ret = ir.function.Ret.none() });
+
+    const code = try isel.selectFunction(allocator, &func);
+    defer allocator.free(code);
+    var buffer = try jit.CodeBuffer.map(code);
+    defer buffer.deinit();
+    const run = buffer.entry(*const fn (*[4]u64) callconv(.c) void, 0);
+    var words = [_]u64{ 1, 0x0f, 0x3c, 0x1000 };
+    run(&words);
+    try std.testing.expectEqualSlices(u64, &.{ 1, 0x0f, 0x3c, 0x33 }, &words);
+}

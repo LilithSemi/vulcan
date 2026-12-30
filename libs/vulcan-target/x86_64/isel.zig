@@ -751,10 +751,12 @@ pub fn compileWithCaps(allocator: std.mem.Allocator, func: *const Function, caps
 
     var desc = try x86_64RegDescription(allocator, &work);
     defer desc.deinit(allocator);
+    const reg_ctx: X86_64RegCtx = .{ .fold = &fold };
+    desc.ctx = &reg_ctx;
     var walloc = try wimmer.allocate(allocator, &work, &desc);
     defer walloc.deinit(allocator);
 
-    const reg_read = try registerReads(allocator, &work);
+    const reg_read = try registerReads(allocator, &work, &reg_ctx);
     defer allocator.free(reg_read);
     var ctx = Ctx{ .func = &work, .fold = &fold, .caps = caps, .reg_read = reg_read, .tests = &tests };
     defer ctx.loc_of.deinit(allocator);
@@ -1867,7 +1869,7 @@ fn lowerInst(allocator: std.mem.Allocator, ctx: *Ctx, inst: ir.function.Inst) Er
         // A masked store is per-lane predication (see `Store.mask`), which this backend has no
         // form for. Writing every lane is a wrong answer, so refuse.
         if (st.mask != null) return error.Unsupported;
-        if (rmwStore(func, ctx.cur_insts, ctx.cur_idx)) |rmw| return emitRmw(allocator, ctx, inst, st, rmw);
+        if (rmwStore(ctx.fold, func, ctx.cur_insts, ctx.cur_idx)) |rmw| return emitRmw(allocator, ctx, inst, st, rmw);
         if (sibAddress(func, inst)) |sib| {
             try emitIndexedStore(allocator, ctx, inst, sib, st.value);
             return;
@@ -2108,7 +2110,7 @@ fn lowerInst(allocator: std.mem.Allocator, ctx: *Ctx, inst: ir.function.Inst) Er
     }
     const result = func.instResult(inst) orelse return unhandledStatement(func.opcode(inst));
     // The op of an in-place update runs inside the store, see `rmwStore`.
-    if ((func.opcode(inst) == .arith or func.opcode(inst) == .arith_imm) and rmwStore(func, ctx.cur_insts, ctx.cur_idx + 1) != null) return;
+    if ((func.opcode(inst) == .arith or func.opcode(inst) == .arith_imm) and rmwStore(ctx.fold, func, ctx.cur_insts, ctx.cur_idx + 1) != null) return;
     // A pure gpr add, shift or convert that no instruction reads, such as an address an indexed
     // access replaced, emits nothing.
     if (ctx.reg_read.len != 0 and !ctx.reg_read[@backingInt(result)] and !isXmm(func, result)) switch (func.opcode(inst)) {
@@ -3010,7 +3012,7 @@ fn lowerInst(allocator: std.mem.Allocator, ctx: *Ctx, inst: ir.function.Inst) Er
             // form for. Reading every lane is a wrong answer, so refuse.
             if (func.opcode(inst).load.mask != null) return error.Unsupported;
             // The store two instructions on writes the result back in place, see `rmwStore`.
-            if (rmwStore(func, ctx.cur_insts, ctx.cur_idx + 2) != null) return;
+            if (rmwStore(ctx.fold, func, ctx.cur_insts, ctx.cur_idx + 2) != null) return;
             // The next arith reads this load as a memory operand.
             if (fusedLoad(func, ctx.cur_insts, ctx.cur_idx + 1) != null) return;
             if (sibAddress(func, inst)) |sib| {
@@ -4614,8 +4616,8 @@ fn foldedCmpImm(func: *const Function, cmp: ir.function.Compare) ?i32 {
 /// `RegDescription.fusedOperands` for x86_64: a constant operand that the instruction encodes
 /// as an immediate is not a register read, so it does not hold a register live.
 fn x86_64FusedOperands(ctx: *const anyopaque, func: *const Function, inst: ir.function.Inst, out: *[wimmer.max_fused_operands]Value) ?u8 {
-    _ = ctx;
-    if (rmwOperands(func, inst, out)) |count| return count;
+    const reg_ctx: *const X86_64RegCtx = @ptrCast(@alignCast(ctx));
+    if (rmwOperands(reg_ctx.fold, func, inst, out)) |count| return count;
     switch (func.opcode(inst)) {
         .icmp => |cmp| if (bitTest(func, cmp)) |b| {
             out[0] = b.index;
@@ -4764,11 +4766,9 @@ const callee_saved_gpr = [_]Reg{ .rbx, .rbp, .r12, .r13, .r14, .r15 };
 /// xmm14, and xmm15 are reserved scratch.
 const xmm_allocatable_count: u16 = 13;
 
-// The backend context the shared allocator threads through
-// `classOf`/`useKind`. x86_64 needs no extra state, since its decisions
-// read only the function, passed separately. So this is a zero-field
-// singleton whose address is a stable, non-owned `ctx` pointer.
-const X86_64RegCtx = struct {};
+// The backend context that the shared allocator gives to each hook. The default has no address
+// folds. A compile that folds addresses sets `ctx` to its own analysis.
+const X86_64RegCtx = struct { fold: *const addrfold.Analysis = &empty_fold };
 const x86_64_reg_ctx: X86_64RegCtx = .{};
 
 /// `RegDescription.classOf` for x86_64. A value lives in the gpr class (0)
@@ -5585,6 +5585,8 @@ pub fn compileFunctionWimmerX86Fold(allocator: std.mem.Allocator, func: *Functio
 
     var desc = try x86_64RegDescription(allocator, func);
     defer desc.deinit(allocator);
+    const reg_ctx: X86_64RegCtx = .{ .fold = &fold };
+    desc.ctx = &reg_ctx;
     var walloc = try wimmer.allocate(allocator, func, &desc);
     defer walloc.deinit(allocator);
 
@@ -5720,7 +5722,7 @@ fn forEachTermOperand(func: *const Function, term: ir.function.Terminator, ctx: 
 /// Mark every value that some emitted machine instruction reads from a register, using the
 /// same operand lists the register allocator sees. A pure op nobody reads emits nothing, so
 /// its own operands do not count as read either.
-fn registerReads(allocator: std.mem.Allocator, func: *const Function) Error![]bool {
+fn registerReads(allocator: std.mem.Allocator, func: *const Function, reg_ctx: *const X86_64RegCtx) Error![]bool {
     const readers = try allocator.alloc(u32, func.valueCount());
     defer allocator.free(readers);
     @memset(readers, 0);
@@ -5734,7 +5736,7 @@ fn registerReads(allocator: std.mem.Allocator, func: *const Function) Error![]bo
         const block: Block = @fromBackingInt(@intCast(bi));
         for (func.blockInsts(block)) |inst| {
             var operands: [wimmer.max_fused_operands]Value = undefined;
-            if (x86_64FusedOperands(undefined, func, inst, &operands)) |count| {
+            if (x86_64FusedOperands(reg_ctx, func, inst, &operands)) |count| {
                 for (operands[0..count]) |v| readers[@backingInt(v)] += 1;
             } else {
                 forEachOperand(func, inst, &empty_fold, readers, Count.add);
@@ -5752,7 +5754,7 @@ fn registerReads(allocator: std.mem.Allocator, func: *const Function) Error![]bo
     }
     while (work.pop()) |inst| {
         var operands: [wimmer.max_fused_operands]Value = undefined;
-        const count: u8 = x86_64FusedOperands(undefined, func, inst, &operands) orelse blk: {
+        const count: u8 = x86_64FusedOperands(reg_ctx, func, inst, &operands) orelse blk: {
             const a = func.opcode(inst);
             switch (a) {
                 .arith => |x| {
@@ -6643,7 +6645,7 @@ fn edgeFeeds(func: *const Function, edge: ir.function.Jump, v: Value, param: Val
 const Rmw = struct { load: ir.function.Inst, op: ir.function.BinOp, other: ?Value, imm: ?i32 };
 
 /// The update whose store is `insts[idx]`, or null.
-fn rmwStore(func: *const Function, insts: []const ir.function.Inst, idx: usize) ?Rmw {
+fn rmwStore(fold: *const addrfold.Analysis, func: *const Function, insts: []const ir.function.Inst, idx: usize) ?Rmw {
     if (idx < 2 or idx >= insts.len) return null;
     const st = switch (func.opcode(insts[idx])) {
         .store => |s| s,
@@ -6661,6 +6663,7 @@ fn rmwStore(func: *const Function, insts: []const ir.function.Inst, idx: usize) 
         else => return null,
     };
     if (load.ptr != st.ptr or load.@"volatile" or load.mask != null or func.isByteOrderTagged(load_inst)) return null;
+    if (fold.offOf(load_inst) != fold.offOf(insts[idx])) return null;
     const loaded = func.instResult(load_inst) orelse return null;
     if (func.valueType(loaded) != func.valueType(st.value)) return null;
     const op_inst = insts[idx - 1];
@@ -6695,7 +6698,7 @@ fn rmwStore(func: *const Function, insts: []const ir.function.Inst, idx: usize) 
 
 /// The register reads of an instruction that is part of an in-place update: the load and the op
 /// read nothing, and the store reads the address and the other operand.
-fn rmwOperands(func: *const Function, inst: ir.function.Inst, out: *[wimmer.max_fused_operands]Value) ?u8 {
+fn rmwOperands(fold: *const addrfold.Analysis, func: *const Function, inst: ir.function.Inst, out: *[wimmer.max_fused_operands]Value) ?u8 {
     const offset: usize = switch (func.opcode(inst)) {
         .load => 2,
         .arith, .arith_imm => 1,
@@ -6707,7 +6710,7 @@ fn rmwOperands(func: *const Function, inst: ir.function.Inst, out: *[wimmer.max_
         if (func.opcode(value_def) != .arith and func.opcode(value_def) != .arith_imm) return null;
     }
     const at = instPosition(func, inst) orelse return null;
-    const rmw = rmwStore(func, at.insts, at.index + offset) orelse return null;
+    const rmw = rmwStore(fold, func, at.insts, at.index + offset) orelse return null;
     if (offset != 0) return 0;
     var count: u8 = 0;
     if (sibAddress(func, inst)) |sib| {
