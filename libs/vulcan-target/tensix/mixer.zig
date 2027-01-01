@@ -267,10 +267,15 @@ const to_core = struct {
 /// The number that a worker tells the root when it has used all of the input.
 const all_used = max_chunks;
 
+/// The copies of the state of a layer in card memory. A round can read one and write the other, so the
+/// state before its rows stays.
+pub const copies = 2;
+
 /// The pages of a layer and the shared pages, the same for all layers.
 pub const Pages = struct {
-    /// The first page of each segment of a tile, and the count.
-    pub const Tile = struct { segments: [3]Order.Segment = @splat(.{}), state: Order.Segment = .{} };
+    /// The first page of each segment of a tile, and the count. `state` is the first copy, and `second`
+    /// is the page of the other one. The second copies follow the pages of all tiles.
+    pub const Tile = struct { segments: [3]Order.Segment = @splat(.{}), state: Order.Segment = .{}, second: u32 = 0 };
 
     pub fn of(shape: Shape, r: Role) Tile {
         var t: Tile = .{};
@@ -291,6 +296,7 @@ pub const Pages = struct {
             .root => t.segments[0] = .{ .at = root_at.lists, .first = first, .pages = 1 },
             .spare => {},
         }
+        if (r.stateIndex()) |i| t.second = firstPage(shape, .root) + 1 + i;
         return t;
     }
 
@@ -317,12 +323,11 @@ pub const Pages = struct {
 
     /// The bytes of a layer in each bank.
     pub fn layerBytes(shape: Shape) u32 {
-        return bankBytes(firstPage(shape, .root) + 1);
+        return bankBytes(firstPage(shape, .root) + 1 + states);
     }
 
-    /// The bytes in each bank of the pages that all layers share: one for each count of rows in the last
-    /// chunk, then the page of the spare tile.
-    pub const shared_bytes = bankBytes(33);
+    /// The bytes in each bank of the pages that all layers share, see `SharedPage.at`.
+    pub const shared_bytes = bankBytes(SharedPage.count_pages);
 
     fn bankBytes(pages: u32) u32 {
         return (pages + 7) / 8 * page_bytes;
@@ -888,7 +893,8 @@ fn rootImage(arena: Allocator, shape: Shape) Error!Image {
     return done(&b, &m, 1);
 }
 
-/// A page that depends only on the count of rows in the last chunk.
+/// A page that depends only on the count of rows in the last chunk. Without rows the state and the
+/// history stay as they are.
 pub const SharedPage = struct {
     /// The rows of the history that come from the last chunk, and those from the chunk before.
     const now = 0;
@@ -896,7 +902,11 @@ pub const SharedPage = struct {
     /// BF16: zero in the rows with tokens, and a number far below zero in the others.
     const idle = 2 * wide;
 
-    /// The page of `count` rows, 1 to 32, is the page `count - 1` of the shared pages.
+    /// The shared page for `count` rows, 0 to 32.
+    pub fn at(count: u32) u32 {
+        return if (count == 0) spare_page + 1 else count - 1;
+    }
+
     pub fn make(count: usize, out: *[page_bytes]u8) void {
         @memset(out, 0);
         out[now..][0..wide].* = pattern(isLast, .{ count, false });
@@ -906,8 +916,9 @@ pub const SharedPage = struct {
         };
     }
 
-    /// The pages of all counts, then one of zeros with the empty lists of the spare tile.
-    pub const count_pages = 33;
+    /// The page of zeros with the empty lists of the spare tile.
+    pub const spare_page = 32;
+    pub const count_pages = 34;
 };
 
 /// Where the data of a card is in host memory, as its tiles see it.
@@ -921,24 +932,28 @@ pub const HostPlaces = struct {
 };
 
 pub const Round = struct {
+    /// Without rows the round only moves the state. The input has one chunk then too, with any finite
+    /// values.
     rows: u32,
     /// The state comes from host memory, or from card memory where the round before left it.
     from_host: bool = false,
     to_host: bool = false,
+    /// The copy of the state in card memory that the round reads, and the one that it writes.
+    from: u1 = 0,
+    to: u1 = 0,
     /// The offsets of the layer and of the shared pages in each bank.
     layer: u32,
     shared: u32,
 };
 
-/// The order of the tile `r`. `list` and `moves` are those of its image.
-pub fn order(shape: Shape, r: Role, list: u32, moves: u32, round: Round, host: HostPlaces) Order {
-    std.debug.assert(round.rows >= 1 and round.rows <= max_rows);
-    const pages = Pages.of(shape, r);
-    const last = (round.rows - 1) % 32;
+/// The order of the tile `r` with its `pages`. `list` and `moves` are those of its image.
+pub fn order(pages: Pages.Tile, r: Role, list: u32, moves: u32, round: Round, host: HostPlaces) Order {
+    std.debug.assert(round.rows <= max_rows);
+    const last = SharedPage.at(if (round.rows == 0) 0 else (round.rows - 1) % 32 + 1);
     var o: Order = .{
         .work = grid.Work.delta,
         .base = round.layer,
-        .chunks = (round.rows + 31) / 32,
+        .chunks = @max(1, (round.rows + 31) / 32),
         .flags = @as(u32, if (round.from_host) Order.from_host else 0) | @as(u32, if (round.to_host) Order.to_host else 0),
         .segments = pages.segments,
         .last_base = round.shared,
@@ -949,13 +964,18 @@ pub fn order(shape: Shape, r: Role, list: u32, moves: u32, round: Round, host: H
     };
     switch (r) {
         .worker => o.last = .{ .at = worker_at.last, .first = last, .pages = 1 },
-        .spare => o.last = .{ .at = low_first, .first = SharedPage.count_pages - 1, .pages = 1 },
+        .spare => o.last = .{ .at = low_first, .first = SharedPage.spare_page, .pages = 1 },
         .root => for (&o.in, host.inputs) |*to, from| {
             to.* = halves(from);
         },
         .core => {},
     }
-    if (r.stateIndex()) |i| o.kept = halves(host.states + i * page_bytes);
+    if (r.stateIndex()) |i| {
+        o.kept = halves(host.states + i * page_bytes);
+        const at = [copies]u32{ pages.state.first, pages.second };
+        o.state.first = at[round.from];
+        o.keep = at[round.to];
+    }
     return o;
 }
 

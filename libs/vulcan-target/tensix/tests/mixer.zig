@@ -43,8 +43,13 @@ pub const Card = struct {
         const c: Card = .{ .b = b, .arena = arena, .shape = shape, .share = share, .shared = at, .layers = try arena.alloc(u32, layers.len), .list = try arena.alloc(u32, w.tiles.len), .moves = try arena.alloc(u32, w.tiles.len) };
         for (0..mixer.SharedPage.count_pages) |i| {
             var page: [mixer.page_bytes]u8 = undefined;
-            if (i < 32) mixer.SharedPage.make(i + 1, &page) else @memset(&page, 0);
+            @memset(&page, 0);
             try c.putPage(at, @intCast(i), &page);
+        }
+        for (0..33) |count| {
+            var page: [mixer.page_bytes]u8 = undefined;
+            mixer.SharedPage.make(count, &page);
+            try c.putPage(at, mixer.SharedPage.at(@intCast(count)), &page);
         }
         at += mixer.Pages.shared_bytes;
         for (layers, c.layers, 0..) |*l, *to, n| {
@@ -87,16 +92,19 @@ pub const Card = struct {
         return c.b.world.host[c.statesAt()..][0 .. mixer.states * mixer.page_bytes];
     }
 
-    /// Runs the rows `x` of a layer. Rows without tokens in the last chunk are zero.
+    /// Runs the rows `x` of a layer. Rows without tokens in the last chunk are zero, because a tile
+    /// multiplies them too.
     pub fn round(c: Card, layer: usize, x: []const []const f32, from_host: bool, to_host: bool) !void {
-        return c.roundIn(layer, x, from_host, to_host, 40_000_000);
+        return c.roundIn(layer, x, .{ .from_host = from_host, .to_host = to_host }, 40_000_000);
     }
 
-    fn roundIn(c: Card, layer: usize, x: []const []const f32, from_host: bool, to_host: bool, max: u64) !void {
+    const Way = struct { from_host: bool = false, to_host: bool = false, from: u1 = 0, to: u1 = 0 };
+
+    fn roundIn(c: Card, layer: usize, x: []const []const f32, way: Way, max: u64) !void {
         const w = c.b.world;
         const input = w.host[input_at..][0 .. inputs * c.shape.columns * 2048];
         @memset(input, 0xff);
-        @memset(input[0 .. (x.len + 31) / 32 * c.shape.columns * 2048], 0);
+        @memset(input[0 .. @max(1, (x.len + 31) / 32) * c.shape.columns * 2048], 0);
         for (x, 0..) |row, r| for (row, 0..) |v, i| {
             std.mem.writeInt(u16, input[(r / 32 * c.shape.columns + i / 32) * 2048 + 2 * place(r % 32, i % 32) ..][0..2], hyper_data.toBf16(v), .little);
         };
@@ -109,7 +117,7 @@ pub const Card = struct {
         host.inputs[1] = sim.host_base + line;
         const orders = try c.arena.alloc(delta_moves.Order, w.tiles.len);
         for (orders, w.coords, c.list, c.moves) |*o, coord, list, moves| {
-            o.* = mixer.order(c.shape, .of(coord), list, moves, .{ .rows = @intCast(x.len), .from_host = from_host, .to_host = to_host, .layer = c.layers[layer], .shared = c.shared }, host);
+            o.* = mixer.order(mixer.Pages.of(c.shape, .of(coord)), .of(coord), list, moves, .{ .rows = @intCast(x.len), .from_host = way.from_host, .to_host = way.to_host, .from = way.from, .to = way.to, .layer = c.layers[layer], .shared = c.shared }, host);
         }
         if (!try w.listRound(orders, max)) return error.NoFlag;
     }
@@ -249,6 +257,59 @@ test "tensix mixer all chunks of a slab, and a state that goes to the host and b
     try c.expectStates();
 }
 
+/// A copy of the formulas and their state.
+fn copyOf(arena: std.mem.Allocator, e: Exact) !Exact {
+    var out = e;
+    out.s = try arena.dupe([head][head]f64, e.s);
+    for (&out.history, e.history) |*to, from| to.* = try arena.dupe(f64, from);
+    return out;
+}
+
+test "tensix mixer rows that a text takes back leave no trace, and a round without rows only moves the state" {
+    var c: Case = try .init(2, 1, 9, .{ .connections = 1 });
+    defer c.deinit();
+    const arena = c.b.arena.allocator();
+    const r = c.rng.random();
+    const max = 40_000_000;
+    // A state of the host goes to the first copy without rows and comes back the same.
+    try below(0.006, try c.slab(40, true, true));
+    const kept = try arena.dupe(u8, c.card.states());
+    try c.card.roundIn(0, &.{}, .{ .from_host = true }, max);
+    @memset(c.card.states(), 0xee);
+    try c.card.roundIn(0, &.{}, .{ .to_host = true, .to = 1 }, max);
+    try std.testing.expectEqualSlices(u8, kept, c.card.states());
+
+    var base: u1 = 0;
+    var waits: [][]const f32 = try arena.alloc([]const f32, 32);
+    var held: usize = 0;
+    for ([_]usize{ 2, 0, 5, 1, 4, 5 }, 0..) |keep, turn| {
+        const n = 5;
+        for (waits[held..][0..n], try rowsOf(arena, r, n, c.layer.width)) |*to, row| to.* = row;
+        const all = waits[0 .. held + n];
+        c.b.world.poison();
+        try c.card.roundIn(0, all, .{ .from = base, .to = ~base }, max);
+        var after = try copyOf(arena, c.exact);
+        try below(0.006, try c.card.compare(&after, all));
+        if (keep == n) {
+            c.exact = after;
+            base = ~base;
+            held = 0;
+        } else held += keep;
+        if (turn == 3) {
+            // The rows that wait go into the state alone.
+            c.b.world.poison();
+            try c.card.roundIn(0, waits[0..held], .{ .from = base, .to = ~base, .to_host = true }, max);
+            _ = try c.card.compare(&c.exact, waits[0..held]);
+            base = ~base;
+            held = 0;
+            try c.expectStates();
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), held);
+    try c.card.roundIn(0, &.{}, .{ .from = base, .to = ~base, .to_host = true }, max);
+    try c.expectStates();
+}
+
 test "tensix mixer the full width" {
     var c: Case = try .init(80, 3, 3, .{ .connections = 1 });
     defer c.deinit();
@@ -373,7 +434,7 @@ test "tensix mixer a lost request or a dead tile ends in a code and gives no fla
         const x = try rowsOf(c.b.arena.allocator(), c.rng.random(), 40, c.layer.width);
         c.b.world.fault = f;
         c.b.world.quiet = true;
-        if (c.card.roundIn(0, x, true, false, 2_500_000)) |_| {
+        if (c.card.roundIn(0, x, .{ .from_host = true }, 2_500_000)) |_| {
             std.debug.print("the round ends with {any}\n", .{f});
             return error.TestUnexpectedResult;
         } else |e| try std.testing.expectEqual(error.NoFlag, e);
@@ -411,4 +472,27 @@ test "tensix mixer every tile has one role and every channel one worker" {
     };
     try std.testing.expectEqual(@as(usize, 1), spare);
     try std.testing.expect(std.mem.allEqual(bool, &seen, true));
+}
+
+test "tensix mixer no page of a layer belongs to two tiles or to two copies of a state" {
+    const shape: mixer.Shape = .{};
+    const count = mixer.Pages.layerBytes(shape) / mixer.page_bytes * 8;
+    const taken = try gpa.alloc(bool, count);
+    defer gpa.free(taken);
+    @memset(taken, false);
+    for ([_]u8{ 1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14 }) |x| for (2..12) |y| {
+        const role: mixer.Role = .of(.{ .x = x, .y = @intCast(y) });
+        const pages = mixer.Pages.of(shape, role);
+        for (pages.segments) |s| for (s.first..s.first + s.pages) |p| {
+            try std.testing.expect(!taken[p]);
+            taken[p] = true;
+        };
+        if (role.stateIndex() != null) for ([_]u32{ pages.state.first, pages.second }) |p| {
+            try std.testing.expect(!taken[p]);
+            taken[p] = true;
+        };
+    };
+    // Only the pages that fill the last turn of the banks are left.
+    const used = std.mem.count(bool, taken, &.{true});
+    try std.testing.expect(count - used < 8);
 }

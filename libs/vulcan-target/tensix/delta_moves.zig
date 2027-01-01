@@ -98,6 +98,8 @@ pub const Order = extern struct {
     kept: [2]u32 = @splat(0),
     /// The host address of the input of each chunk.
     in: [max_parts][2]u32 = @splat(@splat(0)),
+    /// The page of the layer that gets the state at the end.
+    keep: u32 = 0,
 
     /// `pages` pages of card memory from the page `first` of the layer on go to `at`.
     pub const Segment = extern struct { at: u32 = 0, first: u32 = 0, pages: u32 = 0 };
@@ -375,7 +377,7 @@ pub fn Program(comptime m: Places) type {
 
         fn keep(e: *Emit, s: Step) Error!void {
             const order = try orderOf(e);
-            const page = try e.load(order, @offsetOf(Order, "state") + @offsetOf(Order.Segment, "first"));
+            const page = try e.load(order, @offsetOf(Order, "keep"));
             const spot = try cardSpot(e, try e.load(order, @offsetOf(Order, "base")), page, try e.c(0));
             try free(e, one);
             try e.storeValue(one + 0x00, try s.get(e, "a"));
