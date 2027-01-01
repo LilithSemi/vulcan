@@ -13,6 +13,7 @@ pub const apple = @import("vulcan-target/apple.zig");
 pub const glacier = @import("vulcan-target/glacier.zig");
 pub const geyser = @import("vulcan-target/geyser.zig");
 pub const wasm = @import("vulcan-target/wasm.zig");
+pub const tensix = @import("vulcan-target/tensix.zig");
 
 /// Portable C99 source backend: lowers an IR function to equivalent C.
 pub const c = @import("vulcan-target/c.zig");
