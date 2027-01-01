@@ -678,6 +678,8 @@ const river_n = riscv64InOrder(.@"river-rc1.n", .{ .c = true });
 // Micro and small are seeded identical pending the river_hdl re-derivation.
 const river_mi = riscv64InOrder(.@"river-rc1.mi", .{ .m = true, .a = true, .c = true });
 const river_s = riscv64InOrder(.@"river-rc1.s", .{ .m = true, .a = true, .c = true });
+// The control cores of a Tenstorrent Blackhole tile: RV32IM with Zba and Zbb, no compressed code.
+const tt_blackhole = riscv64InOrder(.@"tt-blackhole", .{ .m = true, .zba = true, .zbb = true, .ttinsn = true, .rv64 = false });
 // river_f and river_ma are the RV64GC application-class tiers (full in-order, macro
 // dual-issue), the ones River's RVA22/RVA23 profile actually carries Zicbop for
 // (river/packages/river/lib/src/profiles.dart: `rvZicbop`, part of kRva22U64Extensions).
@@ -1083,6 +1085,7 @@ comptime {
     Model.validate(river_s);
     Model.validate(river_f);
     Model.validate(river_ma);
+    Model.validate(tt_blackhole);
     Model.validate(cascadelake);
     Model.validate(sm_120);
 }
@@ -1103,6 +1106,7 @@ pub fn modelFor(tag: Microarch) *const Model {
         .@"river-rc1.s" => &river_s,
         .@"river-rc1.f" => &river_f,
         .@"river-rc1.ma" => &river_ma,
+        .@"tt-blackhole" => &tt_blackhole,
         .@"cascadelake-sp" => &cascadelake,
         .zen3 => &zen3,
         .zen4 => &zen4,
@@ -1442,5 +1446,33 @@ test "Apple M1 model is selectable and describes Firestorm resources" {
     if (comptime builtin.cpu.arch == .aarch64) {
         if (std.mem.eql(u8, builtin.cpu.model.name, "apple_m1"))
             try std.testing.expectEqual(tag, detectHost().?);
+    }
+}
+
+test "tt-blackhole is an in-order RV32IM core with Zba, Zbb and Tenstorrent words" {
+    const m = modelFor(.@"tt-blackhole");
+    try std.testing.expectEqual(model.Arch.riscv64, m.arch);
+    try std.testing.expectEqual(model.ExecMode.in_order, m.exec);
+    try std.testing.expectEqual(@as(u8, 1), m.issue_width);
+    try std.testing.expectEqual(@as(u16, 0), m.rob_size);
+    try std.testing.expectEqual(@TypeOf(m.features.riscv64){
+        .m = true,
+        .zba = true,
+        .zbb = true,
+        .ttinsn = true,
+        .rv64 = false,
+    }, m.features.riscv64);
+    try std.testing.expect(model.Model.riscv64Conflict(m.features.riscv64) == null);
+    try std.testing.expectEqual(@as(u32, 2), m.latency(.{ .load = .{ .ptr = undefined } }));
+    try std.testing.expectEqual(@as(u32, 1), m.latency(.{ .arith = .{ .op = .add, .lhs = undefined, .rhs = undefined } }));
+}
+
+test "every riscv64 model other than tt-blackhole keeps rv64 and has no Tenstorrent words" {
+    inline for (std.meta.tags(model.Microarch)) |t| {
+        const m = modelFor(t);
+        if (m.arch == .riscv64) {
+            try std.testing.expectEqual(t == .@"tt-blackhole", !m.features.riscv64.rv64);
+            try std.testing.expectEqual(t == .@"tt-blackhole", m.features.riscv64.ttinsn);
+        }
     }
 }

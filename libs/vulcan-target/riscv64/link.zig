@@ -122,7 +122,7 @@ pub const Linked = struct {
 /// A data object's natural alignment, derived from its size (no explicit align field
 /// yet): the next power of two up to `size`, capped at 8. Uniform with the other
 /// backends.
-fn alignOfData(d: Data) usize {
+pub fn alignOfData(d: Data) usize {
     const size: usize = @intCast(@max(@as(u64, 1), d.size));
     return @min(8, std.math.ceilPowerOfTwo(usize, size) catch 8);
 }
@@ -263,7 +263,9 @@ pub fn compileModule(allocator: std.mem.Allocator, module: *const Module) Error!
     var all_relocs: std.ArrayList(isel.Reloc) = .empty;
     defer all_relocs.deinit(allocator);
 
-    const caps: isel.ModelCaps = .{ .floats = module.floats, .vectors = module.vectors };
+    var caps: isel.ModelCaps = if (module.model) |m| isel.capsForModel(m) else .{};
+    caps.floats = module.floats;
+    caps.vectors = caps.vectors and module.vectors;
     for (module.entries.items) |entry| {
         try appendFunction(allocator, &code, &symbols, &all_relocs, entry.name, entry.func, caps);
     }
@@ -450,4 +452,25 @@ test "compileModule carries a global_addr's pcrel_hi20/pcrel_lo12 pair and lays 
     // `global_addr` on a real riscv64 host before `applyGlobalReloc` ever runs. This
     // asserts the fix on any host (incl. this aarch64 one, where execution skips).
     try std.testing.expectEqualStrings("g", linked.relocs[1].symbol);
+}
+
+test "compileModule selects code for the module's model and keeps the generic path without one" {
+    const allocator = std.testing.allocator;
+    var func = Function.init(allocator);
+    defer func.deinit();
+    const i64_t = try func.types.intern(.{ .int = .{ .signedness = .signed, .bits = 64 } });
+    const e = try func.appendBlock();
+    const x = try func.appendBlockParam(e, i64_t);
+    func.setTerminator(e, .{ .ret = ir.function.Ret.one(x) });
+
+    var generic: Module = .{};
+    defer generic.deinit(allocator);
+    try generic.addFunction(allocator, "f", &func);
+    var linked = try compileModule(allocator, &generic);
+    linked.deinit(allocator);
+
+    var narrow: Module = .{ .model = mm.modelFor(.@"tt-blackhole") };
+    defer narrow.deinit(allocator);
+    try narrow.addFunction(allocator, "f", &func);
+    try std.testing.expectError(error.Unsupported, compileModule(allocator, &narrow));
 }

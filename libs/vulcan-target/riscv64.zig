@@ -10,6 +10,7 @@ pub const isel = @import("riscv64/isel.zig");
 pub const emit = @import("riscv64/emit.zig");
 pub const schedule = @import("riscv64/schedule.zig");
 pub const link = @import("riscv64/link.zig");
+pub const firmware = @import("riscv64/firmware.zig");
 pub const object = @import("riscv64/object.zig");
 pub const jit = @import("riscv64/jit.zig");
 pub const compress = @import("riscv64/compress.zig");
@@ -109,6 +110,11 @@ const tests = struct {
     pub const addr_hi_lo = @import("riscv64/tests/addr_hi_lo.zig");
     pub const link_shared = @import("riscv64/tests/link_shared.zig");
     pub const dynamic = @import("riscv64/tests/dynamic.zig");
+    pub const rv32_run = @import("riscv64/tests/rv32_run.zig");
+    pub const rv32 = @import("riscv64/tests/rv32.zig");
+    pub const rv32_random = @import("riscv64/tests/rv32_random.zig");
+    pub const firmware = @import("riscv64/tests/firmware.zig");
+    pub const relax_far = @import("riscv64/tests/relax_far.zig");
 };
 
 test {

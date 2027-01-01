@@ -81,6 +81,8 @@ fn carriedArgs(storage: []Value, index: Value, remaining: ?Value, vector_index: 
 }
 
 pub fn run(allocator: std.mem.Allocator, func: *Function, model: *const mm.Model) Error!bool {
+    // The rewrite sizes pointers as 8 bytes, so it leaves an RV32 function alone.
+    if (model.arch == .riscv64 and !model.features.riscv64.rv64) return false;
     var info = try loops.analyze(allocator, func);
     defer info.deinit(allocator);
     if (info.loops.len == 0) return false;
@@ -2334,4 +2336,19 @@ test "byte-count matching rejects an intervening signed-byte reinterpretation" {
     const positive = try func.appendInst(b, i32t, .{ .convert = .{ .value = source } });
     try std.testing.expect(!convertedFrom(&func, negative, source));
     try std.testing.expect(convertedFrom(&func, positive, source));
+}
+
+test "an RV32 model is left alone, the same part with 64 bit registers is vectorized" {
+    const allocator = testing.allocator;
+    var wide = Function.init(allocator);
+    defer wide.deinit();
+    try buildSaxpy(&wide, .none);
+    try testing.expect(try run(allocator, &wide, registry.modelFor(.@"et-soc")));
+
+    var narrow_model = registry.modelFor(.@"et-soc").*;
+    narrow_model.features.riscv64.rv64 = false;
+    var narrow = Function.init(allocator);
+    defer narrow.deinit();
+    try buildSaxpy(&narrow, .none);
+    try testing.expect(!try run(allocator, &narrow, &narrow_model));
 }

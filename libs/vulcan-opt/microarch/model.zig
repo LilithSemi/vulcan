@@ -112,6 +112,10 @@ pub const Features = union(Arch) {
         /// f16 is held natively in a float register instead of emulated as its f32 widening. When
         /// clear (every model that does not set it), the software emulation is unchanged.
         zfh: bool = false,
+        /// 64 bit registers and instructions. Clear for an RV32 core.
+        rv64: bool = true,
+        /// Tenstorrent instruction words in the instruction stream.
+        ttinsn: bool = false,
     },
     x86_64: struct {
         sse41: bool = false,
@@ -153,6 +157,7 @@ pub const Microarch = enum {
     @"river-rc1.s",
     @"river-rc1.f",
     @"river-rc1.ma",
+    @"tt-blackhole",
     @"cascadelake-sp",
     zen3,
     zen4,
@@ -286,6 +291,13 @@ pub const Model = struct {
         return false;
     }
 
+    /// The reason a riscv64 feature set is inconsistent, or null. `validate` turns it into a compile error.
+    pub fn riscv64Conflict(f: @FieldType(Features, "riscv64")) ?[]const u8 {
+        if (f.ttinsn and f.c) return "riscv64 model sets ttinsn and c, which share one encoding space";
+        if (!f.rv64 and (f.d or f.v or f.c or f.vpu)) return "an RV32 model cannot have d, v, c or vpu";
+        return null;
+    }
+
     /// Compile-time consistency check. Call from a `comptime` block on every model constant so a
     /// malformed model fails the build, not a device.
     pub fn validate(comptime m: Model) void {
@@ -337,6 +349,7 @@ pub const Model = struct {
                     @compileError("riscv64 model claims f/d/v/vpu but has no fpsimd ports");
                 if (m.fuses(.shift_add) and !f.zba and !f.xtheadba)
                     @compileError("riscv64 model declares shift_add fusion but lacks Zba or XTheadBa");
+                if (riscv64Conflict(f)) |why| @compileError(why);
             },
             .x86_64, .nvidia => {},
         }
@@ -640,4 +653,15 @@ fn testThroughput(op: ir.function.Opcode, elem_float: bool) u32 {
 fn testUnit(op: ir.function.Opcode) UnitClass {
     _ = op;
     return .alu;
+}
+
+test "riscv64Conflict refuses ttinsn with c and an RV32 core with d, v, c or vpu" {
+    const F = @FieldType(Features, "riscv64");
+    try std.testing.expect(Model.riscv64Conflict(F{ .ttinsn = true, .c = true }) != null);
+    try std.testing.expect(Model.riscv64Conflict(F{ .rv64 = false, .d = true }) != null);
+    try std.testing.expect(Model.riscv64Conflict(F{ .rv64 = false, .v = true }) != null);
+    try std.testing.expect(Model.riscv64Conflict(F{ .rv64 = false, .c = true }) != null);
+    try std.testing.expect(Model.riscv64Conflict(F{ .rv64 = false, .vpu = true }) != null);
+    try std.testing.expect(Model.riscv64Conflict(F{ .rv64 = false, .m = true, .zba = true, .zbb = true, .ttinsn = true }) == null);
+    try std.testing.expect(Model.riscv64Conflict(F{ .d = true, .c = true, .v = true }) == null);
 }

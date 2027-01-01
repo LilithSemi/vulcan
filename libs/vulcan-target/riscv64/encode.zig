@@ -710,6 +710,11 @@ pub fn ecall() u32 {
     return 0x00000073;
 }
 
+/// `fence iorw, iorw` (full memory fence).
+pub fn fence() u32 {
+    return 0x0ff0_000f;
+}
+
 /// `fmv.d.x rd, rs1` (move 64 integer bits into a float register, RV64).
 pub fn fmv_d_x(rd: FReg, rs1: Reg) u32 {
     return @as(u32, 0b1010011) | (fnum(rd) << 7) | (num(rs1) << 15) | (@as(u32, 0b1111001) << 25);
@@ -2697,4 +2702,8 @@ test "the RVV compare, merge and broadcast forms of a vector select match LLVM's
     try std.testing.expectEqual(@as(u32, 0x67de1057), vmfle_vv(.v0, .v29, .v28));
     try std.testing.expectEqual(@as(u32, 0x6fce8057), vmslt_vv(.v0, .v28, .v29));
     try std.testing.expectEqual(@as(u32, 0x6bde0057), vmsltu_vv(.v0, .v29, .v28));
+}
+
+test "fence is the full iorw fence" {
+    try std.testing.expectEqual(@as(u32, 0x0ff0000f), fence());
 }

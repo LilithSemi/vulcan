@@ -201,6 +201,8 @@ const Allocation = struct {
     /// byte-identical.
     edge_moves: []EdgeMoveSet = &.{},
     edge_move_driven: bool = false,
+    /// Register width in bits, copied from the model caps. Spill slots stay 8 bytes wide at both widths.
+    xlen: u7 = 64,
     /// Per value, its definition position, in the same linear numbering as the liveness pass. The
     /// emission position-coupling assert reads it. This is always a heap-owned dupe (see `deinit`),
     /// so the `&.{}` sentinel is a zero-length slice with no backing allocation, and freeing it is a
@@ -931,7 +933,7 @@ fn reloadInt(allocator: std.mem.Allocator, code: *std.ArrayList(u32), alloc: *co
         .reg => |r| return r,
         .slot => |slot| {
             const off: i12 = @intCast(spill_base + slot * 8);
-            try code.append(allocator, encode.ld(scratch, .x2, off));
+            try code.append(allocator, ldx(alloc.xlen, scratch, .x2, off));
             return scratch;
         },
     }
@@ -1226,6 +1228,7 @@ fn isScalarIntLike(func: *const Function, ty: ir.types.Type) bool {
 /// XLEN by its signedness, so the copy is extended again for the destination type: an i32 to u32
 /// clears the upper 32 bits, a u32 to i32 copies bit 31 into them.
 fn emitIntReinterpret(
+    xlen: u7,
     allocator: std.mem.Allocator,
     code: *std.ArrayList(u32),
     spill_base: u32,
@@ -1237,7 +1240,7 @@ fn emitIntReinterpret(
     const rs = switch (src) {
         .reg => |r| r,
         .slot => |slot| blk: {
-            try code.append(allocator, encode.ld(spill_scratch0, .x2, @intCast(spill_base + slot * 8)));
+            try code.append(allocator, ldx(xlen, spill_scratch0, .x2, @intCast(spill_base + slot * 8)));
             break :blk spill_scratch0;
         },
     };
@@ -1245,20 +1248,21 @@ fn emitIntReinterpret(
         .reg => |r| r,
         .slot => spill_scratch0,
     };
-    if (bits >= 64) {
+    if (bits >= xlen) {
         if (rd != rs) try code.append(allocator, encode.addi(rd, rs, 0));
     } else {
-        const shift: u6 = @intCast(64 - bits);
+        const shift: u6 = @intCast(xlen - bits);
         try code.append(allocator, encode.slli(rd, rs, shift));
         try code.append(allocator, if (signed) encode.srai(rd, rd, shift) else encode.srli(rd, rd, shift));
     }
     switch (dst) {
         .reg => {},
-        .slot => |slot| try code.append(allocator, encode.sd(rd, .x2, @intCast(spill_base + slot * 8))),
+        .slot => |slot| try code.append(allocator, sdx(xlen, rd, .x2, @intCast(spill_base + slot * 8))),
     }
 }
 
 fn emitIntSelectArm(
+    xlen: u7,
     allocator: std.mem.Allocator,
     code: *std.ArrayList(u32),
     spill_base: u32,
@@ -1268,7 +1272,7 @@ fn emitIntSelectArm(
     const rs = switch (src) {
         .reg => |r| r,
         .slot => |slot| blk: {
-            try code.append(allocator, encode.ld(spill_scratch1, .x2, @intCast(spill_base + slot * 8)));
+            try code.append(allocator, ldx(xlen, spill_scratch1, .x2, @intCast(spill_base + slot * 8)));
             break :blk spill_scratch1;
         },
     };
@@ -1279,7 +1283,7 @@ fn emitIntSelectArm(
     if (rd != rs) try code.append(allocator, encode.addi(rd, rs, 0));
     switch (dst) {
         .reg => {},
-        .slot => |slot| try code.append(allocator, encode.sd(rd, .x2, @intCast(spill_base + slot * 8))),
+        .slot => |slot| try code.append(allocator, sdx(xlen, rd, .x2, @intCast(spill_base + slot * 8))),
     }
 }
 
@@ -1288,6 +1292,7 @@ fn emitIntSelectArm(
 /// scratches simultaneously. The local branch distances are patched immediately and stay within a
 /// handful of instructions.
 fn emitSpillSafeIntSelect(
+    xlen: u7,
     allocator: std.mem.Allocator,
     code: *std.ArrayList(u32),
     spill_base: u32,
@@ -1299,17 +1304,17 @@ fn emitSpillSafeIntSelect(
     const cond = switch (cond_loc) {
         .reg => |r| r,
         .slot => |slot| blk: {
-            try code.append(allocator, encode.ld(spill_scratch0, .x2, @intCast(spill_base + slot * 8)));
+            try code.append(allocator, ldx(xlen, spill_scratch0, .x2, @intCast(spill_base + slot * 8)));
             break :blk spill_scratch0;
         },
     };
     const branch_at = code.items.len;
     try code.append(allocator, encode.beq(cond, .x0, 0));
-    try emitIntSelectArm(allocator, code, spill_base, then_loc, dst_loc);
+    try emitIntSelectArm(xlen, allocator, code, spill_base, then_loc, dst_loc);
     const jump_at = code.items.len;
     try code.append(allocator, encode.jal(.x0, 0));
     const else_at = code.items.len;
-    try emitIntSelectArm(allocator, code, spill_base, else_loc, dst_loc);
+    try emitIntSelectArm(xlen, allocator, code, spill_base, else_loc, dst_loc);
     const end_at = code.items.len;
 
     code.items[branch_at] = encode.beq(cond, .x0, @intCast((else_at - branch_at) * 4));
@@ -1481,17 +1486,17 @@ fn quadSlotOff(alloc: *const Allocation, quad_spill_base: u32, v: Value) i12 {
 /// vpu-vector headroom, RVV `vector_scratch`/v31, VPU `float_scratch`/f31). Then it stores the
 /// scratch straight back out to `slot`, at the same width the store/reload arms use. `vpu` selects
 /// the class-1 scratch, the same selection `riscv64RegDescription` makes. It is otherwise unused.
-fn emitSplitAction(allocator: std.mem.Allocator, code: *std.ArrayList(u32), func: *const Function, spill_base: u32, float_spill_base: u32, vspill_base: u32, vpu_vspill_base: u32, vpu_pack_base: u32, vpu: bool, act: SplitAction) std.mem.Allocator.Error!void {
+fn emitSplitAction(xlen: u7, allocator: std.mem.Allocator, code: *std.ArrayList(u32), func: *const Function, spill_base: u32, float_spill_base: u32, vspill_base: u32, vpu_vspill_base: u32, vpu_pack_base: u32, vpu: bool, act: SplitAction) std.mem.Allocator.Error!void {
     switch (act.class) {
         0 => switch (act.kind) {
-            .store => try code.append(allocator, encode.sd(act.reg, .x2, @intCast(spill_base + act.slot * 8))),
-            .reload => try code.append(allocator, encode.ld(act.reg, .x2, @intCast(spill_base + act.slot * 8))),
+            .store => try code.append(allocator, sdx(xlen, act.reg, .x2, @intCast(spill_base + act.slot * 8))),
+            .reload => try code.append(allocator, ldx(xlen, act.reg, .x2, @intCast(spill_base + act.slot * 8))),
             .move => if (act.reg != act.from_reg) try code.append(allocator, encode.addi(act.reg, act.from_reg, 0)),
             .slot_to_slot => {
                 const off_src: i12 = @intCast(spill_base + act.move_from_slot * 8);
                 const off_dst: i12 = @intCast(spill_base + act.slot * 8);
-                try code.append(allocator, encode.ld(spill_scratch0, .x2, off_src));
-                try code.append(allocator, encode.sd(spill_scratch0, .x2, off_dst));
+                try code.append(allocator, ldx(xlen, spill_scratch0, .x2, off_src));
+                try code.append(allocator, sdx(xlen, spill_scratch0, .x2, off_dst));
             },
         },
         1 => {
@@ -1559,6 +1564,16 @@ fn emitSplitAction(allocator: std.mem.Allocator, code: *std.ArrayList(u32), func
     }
 }
 
+/// Loads a full register: `lw` on a 32 bit target, `ld` on a 64 bit target.
+fn ldx(xlen: u7, rd: Reg, rs1: Reg, imm: i12) u32 {
+    return if (xlen == 32) encode.lw(rd, rs1, imm) else encode.ld(rd, rs1, imm);
+}
+
+/// Stores a full register: `sw` on a 32 bit target, `sd` on a 64 bit target.
+fn sdx(xlen: u7, rs2: Reg, rs1: Reg, imm: i12) u32 {
+    return if (xlen == 32) encode.sw(rs2, rs1, imm) else encode.sd(rs2, rs1, imm);
+}
+
 /// Materialize a 32-bit value into integer register `rd`. When `bits` does not fit a 12-bit
 /// signed immediate, this emits `lui rd, hi` immediately followed by `addi rd, rd, lo`. The pair
 /// is adjacent by construction (the same hi/lo address-pair shape `caps.fuse_addr_hi_lo` guards for
@@ -1610,23 +1625,37 @@ fn loadImm64(allocator: std.mem.Allocator, code: *std.ArrayList(u32), rd: Reg, v
     if (low != 0) try code.append(allocator, encode.addi(rd, rd, low));
 }
 
-// An RV64 shift sees the whole register. Optimized narrow arithmetic can
-// leave bits above the IR type's width, so extend from the source width first.
-fn rightShiftSource(allocator: std.mem.Allocator, code: *std.ArrayList(u32), source: Reg, bits: u32, unsigned: bool) std.mem.Allocator.Error!Reg {
-    if (bits >= 64) return source;
-    const shift: u6 = @intCast(64 - bits);
-    try code.append(allocator, encode.slli(spill_scratch0, source, shift));
+/// Materialize `value` cut to the register width `xlen`. A 32 bit target never emits a shift pair.
+fn loadImm(allocator: std.mem.Allocator, code: *std.ArrayList(u32), xlen: u7, rd: Reg, value: u64) std.mem.Allocator.Error!void {
+    if (xlen == 64) return loadImm64(allocator, code, rd, value);
+    const bits: u32 = @truncate(value);
+    const signed: i32 = @bitCast(bits);
+    if (signed >= -2048 and signed <= 2047) {
+        try code.append(allocator, encode.addi(rd, .x0, @intCast(signed)));
+        return;
+    }
+    const lo: i12 = @bitCast(@as(u12, @truncate(bits)));
+    try code.append(allocator, encode.lui(rd, @truncate((bits +% 0x800) >> 12)));
+    if (lo != 0) try code.append(allocator, encode.addi(rd, rd, lo));
+}
+
+// A shift sees the whole register. Optimized narrow arithmetic can leave bits above the IR type's
+// width, so extend from the source width first. A value that fills the register is returned as is.
+fn extend(allocator: std.mem.Allocator, code: *std.ArrayList(u32), xlen: u7, dst: Reg, source: Reg, bits: u32, unsigned: bool) std.mem.Allocator.Error!Reg {
+    if (bits >= xlen) return source;
+    const shift: u6 = @intCast(xlen - bits);
+    try code.append(allocator, encode.slli(dst, source, shift));
     try code.append(allocator, if (unsigned)
-        encode.srli(spill_scratch0, spill_scratch0, shift)
+        encode.srli(dst, dst, shift)
     else
-        encode.srai(spill_scratch0, spill_scratch0, shift));
-    return spill_scratch0;
+        encode.srai(dst, dst, shift));
+    return dst;
 }
 
 fn wordShiftImmediate(func: *const Function, ty: ir.types.Type, amount: i64, dst: Reg, src: Reg) ?u32 {
     // A positive logical shift clears bit 31, so SRLIW's sign extension also
     // gives the canonical unsigned result. Shift zero needs the normal path.
-    if (intBits(func, ty) != 32 or amount <= 0 or amount >= 32) return null;
+    if (intBits(func, ty, 64) != 32 or amount <= 0 or amount >= 32) return null;
     const shift: u5 = @intCast(amount);
     return if (isUnsignedInt(func, ty)) encode.srliw(dst, src, shift) else encode.sraiw(dst, src, shift);
 }
@@ -1893,7 +1922,7 @@ fn emitQuantScpLineLoad(allocator: std.mem.Allocator, code: *std.ArrayList(u32),
 }
 
 /// Size in bytes of a stack slot for `ty`. Aggregates are not yet supported.
-fn typeSize(func: *const Function, ty: ir.types.Type) Error!u32 {
+fn typeSize(func: *const Function, ty: ir.types.Type, xlen: u7) Error!u32 {
     return switch (func.types.type_kind(ty)) {
         .bool => 1,
         .int => |i| (@as(u32, i.bits) + 7) / 8,
@@ -1905,15 +1934,15 @@ fn typeSize(func: *const Function, ty: ir.types.Type) Error!u32 {
             // Size only, not lowering: riscv64 has no f128 codegen yet.
             .f128 => 16,
         },
-        .ptr => 8,
+        .ptr => xlen / 8,
         // A blob-typed alloca, sized for its stack slot only (element count times element size,
         // like aarch64). The frontend stores an aggregate local as an array-of-64-bit-words blob
         // (a struct local, a by-value struct return destination slot, or an aggregate `va_list`),
         // so a function with any of those needs to size it. This was once gated on `is_variadic`,
         // which rejected a struct local on riscv64. A function with no aggregate
         // alloca never reaches this arm, so its frame stays byte-identical.
-        .array => |a| @as(u32, @intCast(a.len)) * try typeSize(func, a.elem),
-        .vector => |v| v.len * try typeSize(func, v.elem),
+        .array => |a| @as(u32, @intCast(a.len)) * try typeSize(func, a.elem, xlen),
+        .vector => |v| v.len * try typeSize(func, v.elem, xlen),
         else => error.Unsupported,
     };
 }
@@ -1928,9 +1957,9 @@ test "typeSize reports 2 bytes for f16, unlike 4 for f32 and 8 for f64" {
     const f32_t = try func.types.intern(.{ .float = .f32 });
     const f64_t = try func.types.intern(.{ .float = .f64 });
 
-    try std.testing.expectEqual(@as(u32, 2), try typeSize(&func, f16_t));
-    try std.testing.expectEqual(@as(u32, 4), try typeSize(&func, f32_t));
-    try std.testing.expectEqual(@as(u32, 8), try typeSize(&func, f64_t));
+    try std.testing.expectEqual(@as(u32, 2), try typeSize(&func, f16_t, 64));
+    try std.testing.expectEqual(@as(u32, 4), try typeSize(&func, f32_t, 64));
+    try std.testing.expectEqual(@as(u32, 8), try typeSize(&func, f64_t, 64));
 }
 
 /// A register-to-register move within one register class.
@@ -2085,13 +2114,13 @@ fn shiftedFloatSpillBase(base: u32, frame_size: i12, stack_area: i12, used: bool
     return base + @as(u32, @intCast(stack_area));
 }
 
-/// Store the outgoing stack arguments at `8 * index` above the dropped sp. A float source in a slot
+/// Store the outgoing stack arguments one register width apart above the dropped sp. A float source in a slot
 /// reloads into `scratch` from `float_spill_base`, which already includes the sp drop.
-fn storeStackArgs(allocator: std.mem.Allocator, code: *std.ArrayList(u32), alloc: *const Allocation, float_spill_base: u32, pos: usize, scratch: FReg, args: []const StackArg) std.mem.Allocator.Error!void {
+fn storeStackArgs(xlen: u7, allocator: std.mem.Allocator, code: *std.ArrayList(u32), alloc: *const Allocation, float_spill_base: u32, pos: usize, scratch: FReg, args: []const StackArg) std.mem.Allocator.Error!void {
     for (args, 0..) |arg, j| {
-        const off: i12 = @intCast(j * 8);
+        const off: i12 = @intCast(j * (xlen / 8));
         switch (arg) {
-            .int => |src| try code.append(allocator, encode.sd(src, .x2, off)),
+            .int => |src| try code.append(allocator, sdx(xlen, src, .x2, off)),
             .float => |f| {
                 const src = try reloadFloat(allocator, code, alloc, float_spill_base, f.value, pos, f.d64, scratch);
                 try code.append(allocator, if (f.d64) encode.fsd(src, .x2, off) else encode.fsw(src, .x2, off));
@@ -2367,28 +2396,28 @@ fn emitRoundToHalf(allocator: std.mem.Allocator, code: *std.ArrayList(u32), fr: 
 }
 
 /// Bit width of an integer-like type for choosing a load/store width.
-fn intBits(func: *const Function, ty: ir.types.Type) u16 {
+fn intBits(func: *const Function, ty: ir.types.Type, xlen: u7) u16 {
     return switch (func.types.type_kind(ty)) {
         .int => |i| i.bits,
         .bool => 1,
-        else => 64, // ptr and the like
+        else => xlen, // ptr and the like
     };
 }
 
 /// The load instruction for an integer-like value of `ty`: byte/halfword loads
 /// sign- or zero-extend by signedness. Word and doubleword as usual.
-fn intLoadInsn(func: *const Function, ty: ir.types.Type, rd: Reg, base: Reg, off: i12) u32 {
+fn intLoadInsn(func: *const Function, ty: ir.types.Type, xlen: u7, rd: Reg, base: Reg, off: i12) u32 {
     const signed = isSignedInt(func, ty);
-    const bits = intBits(func, ty);
+    const bits = intBits(func, ty, xlen);
     if (bits <= 8) return if (signed) encode.lb(rd, base, off) else encode.lbu(rd, base, off);
     if (bits <= 16) return if (signed) encode.lh(rd, base, off) else encode.lhu(rd, base, off);
-    if (bits <= 32) return if (signed) encode.lw(rd, base, off) else encode.lwu(rd, base, off);
+    if (bits <= 32) return if (signed or xlen == 32) encode.lw(rd, base, off) else encode.lwu(rd, base, off);
     return encode.ld(rd, base, off);
 }
 
 fn isSignedWordLoad(func: *const Function, value: Value) bool {
     const ty = func.valueType(value);
-    if (intBits(func, ty) != 32 or !isSignedInt(func, ty)) return false;
+    if (intBits(func, ty, 64) != 32 or !isSignedInt(func, ty)) return false;
     const def = func.definingInst(value) orelse return false;
     return func.opcode(def) == .load;
 }
@@ -2417,8 +2446,8 @@ fn fixedIntParamCount(func: *const Function) u32 {
 }
 
 /// The store instruction for an integer-like value of `ty` (width only).
-fn intStoreInsn(func: *const Function, ty: ir.types.Type, vr: Reg, base: Reg, off: i12) u32 {
-    const bits = intBits(func, ty);
+fn intStoreInsn(func: *const Function, ty: ir.types.Type, xlen: u7, vr: Reg, base: Reg, off: i12) u32 {
+    const bits = intBits(func, ty, xlen);
     if (bits <= 8) return encode.sb(vr, base, off);
     if (bits <= 16) return encode.sh(vr, base, off);
     if (bits <= 32) return encode.sw(vr, base, off);
@@ -2673,7 +2702,7 @@ fn wordOnlyIntegerUses(allocator: std.mem.Allocator, func: *const Function) std.
                 for (ret.slice()) |value| {
                     if (!isWordInteger(func, value)) continue;
                     // The C906 single-value return explicitly emits sext.w.
-                    if (ret.count != 1 or intBits(func, func.valueType(value)) != 32) return false;
+                    if (ret.count != 1 or intBits(func, func.valueType(value), 64) != 32) return false;
                 }
             },
             .jump => {},
@@ -2694,7 +2723,7 @@ fn wordOnlyIntegerUses(allocator: std.mem.Allocator, func: *const Function) std.
 /// standalone shifted value is safe). The shl must immediately precede the add, so nothing runs
 /// between them and `b` still holds its value at the add (loaded fresh there), exactly as
 /// `fusesIntoNextArith` relies on for the fused product's operands.
-fn fusesIntoNextShiftAdd(func: *const Function, insts: []const ir.function.Inst, idx: usize, enabled: bool) bool {
+fn fusesIntoNextShiftAdd(func: *const Function, insts: []const ir.function.Inst, idx: usize, enabled: bool, xlen: u7) bool {
     if (!enabled) return false;
     const shl = switch (func.opcode(insts[idx])) {
         .arith_imm => |a| a,
@@ -2713,9 +2742,9 @@ fn fusesIntoNextShiftAdd(func: *const Function, insts: []const ir.function.Inst,
     if (add.op != .add) return false; // only `.add` folds (no sh-sub form)
     const result = func.instResult(insts[idx]) orelse return false;
     if (add.lhs != result and add.rhs != result) return false; // must consume the shl's result
-    if (intBits(func, func.valueType(result)) != 64) return false;
+    if (intBits(func, func.valueType(result), xlen) != xlen) return false;
     // 64-bit result only: sh{k}add is a full 64-bit add. A 32-bit result would need sh{k}add.uw.
-    if (intBits(func, func.valueType(func.instResult(insts[idx + 1]) orelse return false)) != 64) return false;
+    if (intBits(func, func.valueType(func.instResult(insts[idx + 1]) orelse return false), xlen) != xlen) return false;
     // Single-use: the shifted value is read only by this add. Since the shl immediately precedes it
     // and is one of its operands, a total use-count of exactly 1 means this is the sole use, so
     // skipping the materialization harms nothing.
@@ -3768,7 +3797,7 @@ test "shared edge copies preserve the registers used by the branch" {
 /// any slot<->slot shuffle routed through the class scratch), so each move is a primitive reg/slot op.
 fn emitEdgeMoves(allocator: std.mem.Allocator, code: *std.ArrayList(u32), alloc: *const Allocation, spill_base: u32, float_spill_base: u32, vspill_base: u32, vpu_vspill_base: u32, vpu_pack_base: u32, pred: Block, succ: Block) std.mem.Allocator.Error!void {
     const set = findEdgeMoves(alloc, pred, succ) orelse return;
-    for (set.moves) |m| try emitOneEdgeMove(allocator, code, spill_base, float_spill_base, vspill_base, vpu_vspill_base, vpu_pack_base, m);
+    for (set.moves) |m| try emitOneEdgeMove(alloc.xlen, allocator, code, spill_base, float_spill_base, vspill_base, vpu_vspill_base, vpu_pack_base, m);
 }
 
 /// Emit one ordered edge move. Class 0 (int): reg->reg `mv`, reg->slot `sd`, slot->reg `ld` (8-byte
@@ -3780,7 +3809,7 @@ fn emitEdgeMoves(allocator: std.mem.Allocator, code: *std.ArrayList(u32), alloc:
 /// (32-byte slots, the fixed <8 x f32> width, addressed by the op's own displacement off `sp`). A
 /// slot->slot op never appears (the shared ordering expanded it through the class scratch), so it is
 /// unreachable.
-fn emitOneEdgeMove(allocator: std.mem.Allocator, code: *std.ArrayList(u32), spill_base: u32, float_spill_base: u32, vspill_base: u32, vpu_vspill_base: u32, vpu_pack_base: u32, m: EdgeMove) std.mem.Allocator.Error!void {
+fn emitOneEdgeMove(xlen: u7, allocator: std.mem.Allocator, code: *std.ArrayList(u32), spill_base: u32, float_spill_base: u32, vspill_base: u32, vpu_vspill_base: u32, vpu_pack_base: u32, m: EdgeMove) std.mem.Allocator.Error!void {
     switch (m.class) {
         0 => switch (m.src) {
             .reg => |si| {
@@ -3790,13 +3819,13 @@ fn emitOneEdgeMove(allocator: std.mem.Allocator, code: *std.ArrayList(u32), spil
                         const dr: Reg = @fromBackingInt(@intCast(@as(u5, @intCast(di))));
                         if (sr != dr) try code.append(allocator, encode.addi(dr, sr, 0));
                     },
-                    .slot => |ds| try code.append(allocator, encode.sd(sr, .x2, @intCast(spill_base + ds * 8))),
+                    .slot => |ds| try code.append(allocator, sdx(xlen, sr, .x2, @intCast(spill_base + ds * 8))),
                 }
             },
             .slot => |ss| switch (m.dst) {
                 .reg => |di| {
                     const dr: Reg = @fromBackingInt(@intCast(@as(u5, @intCast(di))));
-                    try code.append(allocator, encode.ld(dr, .x2, @intCast(spill_base + ss * 8)));
+                    try code.append(allocator, ldx(xlen, dr, .x2, @intCast(spill_base + ss * 8)));
                 },
                 .slot => unreachable, // slot->slot was expanded through the class scratch
             },
@@ -4096,6 +4125,13 @@ pub const ModelCaps = struct {
     /// `error.Unsupported`, so the code has no V instruction. `vpu` puts vectors on the VPU
     /// instead, so this flag has no effect when `vpu` is set.
     vectors: bool = true,
+    /// Register width in bits, 64 or 32. At 32 the code is RV32IM for the ilp32 ABI, integers only,
+    /// and `compileFunction` refuses what `refuseRv32` lists.
+    xlen: u7 = 64,
+    /// The target has multiply and divide. Models with `rv64` keep it true, whatever their `m` bit says.
+    mul: bool = true,
+    /// The instruction stream may carry Tenstorrent words.
+    ttinsn: bool = false,
 };
 
 // RV64 adds can write over a dying source. For an FMA, prefer the addend
@@ -4269,7 +4305,63 @@ pub fn capsForModel(model: *const mm.Model) ModelCaps {
         .fuse_shift_add = model.fuses(.shift_add) and (model.features.riscv64.zba or model.features.riscv64.xtheadba),
         .fuse_addr_hi_lo = model.fuses(.addr_hi_lo),
         .vectors = model.features.riscv64.v,
+        .xlen = if (model.features.riscv64.rv64) 64 else 32,
+        .mul = model.features.riscv64.rv64 or model.features.riscv64.m,
+        .ttinsn = model.features.riscv64.ttinsn,
     };
+}
+
+fn fitsWord(c: i64) bool {
+    return c >= std.math.minInt(i32) and c <= std.math.maxInt(u32);
+}
+
+fn mulClass(op: ir.function.BinOp) bool {
+    return switch (op) {
+        .mul, .div, .rem, .mulh => true,
+        .add, .sub, .bit_and, .bit_or, .bit_xor, .shl, .shr => false,
+    };
+}
+
+/// Refuses what a 32 bit target cannot lower. Every opcode has its own arm.
+fn refuseRv32(func: *const Function, caps: ModelCaps) Error!void {
+    if (func.is_variadic or func.sret) return error.Unsupported;
+    if (caps.tune_c906 or caps.xtheadba or caps.xtheadmac or caps.vpu or caps.zfh) return error.Unsupported;
+    for (0..func.valueCount()) |i| {
+        const value: ir.function.Value = @fromBackingInt(@intCast(i));
+        switch (func.types.type_kind(func.valueType(value))) {
+            .bool, .ptr => {},
+            .int => |int| if (int.bits > 32) return error.Unsupported,
+            .float, .vector, .@"struct", .array, .slice => return error.Unsupported,
+        }
+    }
+    for (0..func.blockCount()) |bi| {
+        for (func.blockInsts(@fromBackingInt(@intCast(bi)))) |inst| switch (func.opcode(inst)) {
+            .iconst => |c| if (!fitsWord(c)) return error.Unsupported,
+            .arith => |a| if (!caps.mul and mulClass(a.op)) return error.Unsupported,
+            .arith_imm => |a| if ((!caps.mul and mulClass(a.op)) or !fitsWord(a.imm)) return error.Unsupported,
+            .call => |c| if (c.is_variadic or c.sret or c.ret_regs != 0) return error.Unsupported,
+            .call_indirect => |c| if (c.is_variadic or c.sret or c.ret_regs != 0) return error.Unsupported,
+            .icmp, .select, .convert, .unary, .alloca, .global_addr, .load, .store, .prefetch, .@"if" => {},
+            .fconst,
+            .fconst128,
+            .struct_new,
+            .extract,
+            .decode_low_float,
+            .encode_low_float,
+            .dequantize_nvfp4,
+            .quantize_nvfp4,
+            .va_start,
+            .va_arg,
+            .va_end,
+            .dot,
+            .reduce,
+            .splat,
+            .matmul,
+            .barrier,
+            .atomic_rmw,
+            => return error.Unsupported,
+        };
+    }
 }
 
 test "capsForModel reads river-rc1.ma's fusion table: cmp/shift/addr_hi_lo on, arith off" {
@@ -4492,6 +4584,7 @@ fn usesVector(func: *const Function) bool {
 }
 
 fn compileFunctionInternal(allocator: std.mem.Allocator, func: *const Function, caps: ModelCaps, spill_evidence: ?*LowFloatSpillEvidence) Error!Compiled {
+    if (caps.xlen == 32) try refuseRv32(func, caps);
     // f16 lowering has two modes (see `ModelCaps.zfh`). Software emulation (no Zfh, the default):
     // an f16 is held as its f32 widening in a float register and every boundary rounds via the
     // inline convert routines (`emitHalfToFloat`/`emitFloatToHalf`). Those routines need dedicated
@@ -4609,6 +4702,7 @@ fn compileFunctionInternal(allocator: std.mem.Allocator, func: *const Function, 
     defer walloc.deinit(allocator);
 
     var alloc = try translateAllocation(allocator, &work, caps.vpu, &walloc);
+    alloc.xlen = caps.xlen;
     defer alloc.deinit(allocator);
 
     if (spill_evidence) |evidence| collectLowFloatSpillEvidence(&work, &alloc, evidence);
@@ -4688,6 +4782,8 @@ fn writesX8(code: []const u32) bool {
 }
 
 fn emitFrame(allocator: std.mem.Allocator, func: *const Function, caps: ModelCaps, uses_f16: bool, reachable: []const bool, alloc: *Allocation, fold: *const addrfold.Analysis, save_x8: bool) Error!Compiled {
+    const xlen = caps.xlen;
+    const xbytes: usize = xlen / 8;
     const word_only = caps.tune_c906 and try wordOnlyIntegerUses(allocator, func);
     const fetch_align = caps.fetch_align;
     const vpu = caps.vpu;
@@ -4757,7 +4853,7 @@ fn emitFrame(allocator: std.mem.Allocator, func: *const Function, caps: ModelCap
         for (func.blockInsts(@fromBackingInt(@intCast(bi)))) |inst| {
             switch (func.opcode(inst)) {
                 .alloca => |al| {
-                    const size = try typeSize(func, al.elem);
+                    const size = try typeSize(func, al.elem, xlen);
                     frame = alignUp(frame, size); // natural alignment
                     if (frame > 2047) return error.Unsupported; // large frames: later
                     try slot_offset.put(allocator, func.instResult(inst).?, @intCast(frame));
@@ -4962,8 +5058,8 @@ fn emitFrame(allocator: std.mem.Allocator, func: *const Function, caps: ModelCap
     const va_save_base: u32 = if (func.is_variadic) @as(u32, @intCast(frame_size)) - 64 else 0;
     // Prologue: open the frame, then preserve ra and the callee-saved registers.
     if (frame_size != 0) try code.append(allocator, encode.addi(.x2, .x2, -frame_size));
-    if (non_leaf) try code.append(allocator, encode.sd(.x1, .x2, ra_off)); // save ra
-    for (used_saved.items) |sv| try code.append(allocator, encode.sd(sv.reg, .x2, sv.off));
+    if (non_leaf) try code.append(allocator, sdx(xlen, .x1, .x2, ra_off)); // save ra
+    for (used_saved.items) |sv| try code.append(allocator, sdx(xlen, sv.reg, .x2, sv.off));
     // In vpu (et-soc) mode every scalar float is fp32 and the sw-sysemu oracle implements only the
     // 32-bit fsw/flw scalar forms (not the 64-bit fsd/fld doubleword forms, which trap as illegal),
     // so save the callee-saved float pair (f8/f9, the vpu float spill scratch) with fsw. Outside vpu
@@ -5133,14 +5229,14 @@ fn emitFrame(allocator: std.mem.Allocator, func: *const Function, caps: ModelCap
                         },
                         .slot => |slot| {
                             const off: i12 = @intCast(spill_base + slot * 8);
-                            try code.append(allocator, encode.sd(arg, .x2, off));
+                            try code.append(allocator, sdx(xlen, arg, .x2, off));
                         },
                     }
                 } else if (alloc.int.get(p)) |home| {
                     if (alloc.incoming_stack.get(p)) |idx| {
                         // Above this frame, in the caller's outgoing argument area.
-                        const off: i12 = @intCast(@as(i32, frame_size) + @as(i32, @intCast(idx)) * 8);
-                        try code.append(allocator, encode.ld(home, .x2, off));
+                        const off: i12 = @intCast(@as(i32, frame_size) + @as(i32, @intCast(idx)) * @as(i32, @intCast(xbytes)));
+                        try code.append(allocator, ldx(xlen, home, .x2, off));
                     } else {
                         if (home != arg) try code.append(allocator, encode.addi(home, arg, 0));
                     }
@@ -5150,7 +5246,7 @@ fn emitFrame(allocator: std.mem.Allocator, func: *const Function, caps: ModelCap
                     // `allocateRegisters`'s entry-param arm): store the incoming argument into it.
                     const slot = alloc.int_spill.get(p).?;
                     const off: i12 = @intCast(spill_base + slot * 8);
-                    try code.append(allocator, encode.sd(arg, .x2, off));
+                    try code.append(allocator, sdx(xlen, arg, .x2, off));
                 }
                 ia += 1;
             }
@@ -5238,7 +5334,7 @@ fn emitFrame(allocator: std.mem.Allocator, func: *const Function, caps: ModelCap
         // The moves of the one if-edge into this block (see `edgeMoveOnIfEdge`).
         if (alloc.edge_move_driven) for (alloc.edge_moves) |set| {
             if (set.succ != block or !blockHasIf(func, set.pred)) continue;
-            for (set.moves) |m| try emitOneEdgeMove(allocator, &code, spill_base, float_spill_base, vspill_base, vpu_vspill_base, vpu_pack_base, m);
+            for (set.moves) |m| try emitOneEdgeMove(xlen, allocator, &code, spill_base, float_spill_base, vspill_base, vpu_vspill_base, vpu_pack_base, m);
         };
 
         // A structured `if` is the block's exit. The trailing terminator is dead.
@@ -5276,7 +5372,7 @@ fn emitFrame(allocator: std.mem.Allocator, func: *const Function, caps: ModelCap
                 // guarantees it), so a reload-then-respill at one use loads live bits before re-saving.
                 // The Wimmer path also produces class-1 (float) and `.move` actions. `emitSplitAction`
                 // dispatches on class/kind and is byte-identical for the native class-0 store/reload.
-                try emitSplitAction(allocator, &code, func, spill_base, float_spill_base, vspill_base, vpu_vspill_base, vpu_pack_base, vpu, act);
+                try emitSplitAction(xlen, allocator, &code, func, spill_base, float_spill_base, vspill_base, vpu_vspill_base, vpu_pack_base, vpu, act);
                 action_cursor += 1;
             }
             switch (func.opcode(inst)) {
@@ -5517,7 +5613,7 @@ fn emitFrame(allocator: std.mem.Allocator, func: *const Function, caps: ModelCap
                         // `sh{k}add rd, b, x` (rd = x + (b << k)) instead of a separate slli then add.
                         // The shl was skipped, so load `b` (the shifted operand) and `x` (the addend)
                         // directly here (both still resident, nothing ran between them and this add).
-                        if (a.op == .add and inst_idx >= 1 and fusesIntoNextShiftAdd(func, block_insts, inst_idx - 1, fuse_shift_add)) {
+                        if (a.op == .add and inst_idx >= 1 and fusesIntoNextShiftAdd(func, block_insts, inst_idx - 1, fuse_shift_add, xlen)) {
                             const shl = func.opcode(block_insts[inst_idx - 1]).arith_imm;
                             const shl_result = func.instResult(block_insts[inst_idx - 1]).?;
                             const x_val = if (a.lhs == shl_result) a.rhs else a.lhs; // the add's non-shl operand, x
@@ -5537,7 +5633,7 @@ fn emitFrame(allocator: std.mem.Allocator, func: *const Function, caps: ModelCap
                             try code.append(allocator, word);
                             switch (rd_loc) {
                                 .reg => {},
-                                .slot => |slot| try code.append(allocator, encode.sd(rd, .x2, @intCast(spill_base + slot * 8))),
+                                .slot => |slot| try code.append(allocator, sdx(xlen, rd, .x2, @intCast(spill_base + slot * 8))),
                             }
                             continue;
                         }
@@ -5557,26 +5653,34 @@ fn emitFrame(allocator: std.mem.Allocator, func: *const Function, caps: ModelCap
                             } else null
                         else
                             null;
+                        const bits = intBits(func, lhs_type, xlen);
                         const shift_source = if (a.op == .shr and immediate == null)
-                            try rightShiftSource(allocator, &code, rs1, intBits(func, lhs_type), unsigned)
+                            try extend(allocator, &code, xlen, spill_scratch0, rs1, bits, unsigned)
                         else
                             rs1;
-                        const word = immediate orelse if (word_only and a.op == .mul and intBits(func, lhs_type) == 32)
+                        // A narrow operand on a 32 bit target is extended before an operation that reads the whole register.
+                        const reads_all = xlen == 32 and bits < 32 and (a.op == .div or a.op == .rem or a.op == .mulh);
+                        const lhs = if (reads_all) try extend(allocator, &code, xlen, spill_scratch0, rs1, bits, unsigned) else rs1;
+                        const rhs = if (reads_all) try extend(allocator, &code, xlen, spill_scratch1, rs2, bits, unsigned) else rs2;
+                        const word = immediate orelse if (word_only and a.op == .mul and bits == 32)
                             encode.mulw(rd, rs1, rs2)
                         else if (unsigned and a.op == .div)
-                            encode.divu(rd, rs1, rs2)
+                            encode.divu(rd, lhs, rhs)
                         else if (unsigned and a.op == .rem)
-                            encode.remu(rd, rs1, rs2)
+                            encode.remu(rd, lhs, rhs)
                         else if (unsigned and a.op == .shr)
                             encode.srl(rd, shift_source, rs2) // logical right shift
-                        else if (unsigned and a.op == .mulh)
+                        else if (reads_all and a.op == .mulh) narrow_high: {
+                            try code.append(allocator, encode.mul(rd, lhs, rhs));
+                            break :narrow_high if (unsigned) encode.srli(rd, rd, @intCast(bits)) else encode.srai(rd, rd, @intCast(bits));
+                        } else if (unsigned and a.op == .mulh)
                             encode.mulhu(rd, rs1, rs2) // unsigned high multiply
                         else
-                            arithWord(a.op, rd, shift_source, rs2);
+                            arithWord(a.op, rd, if (a.op == .shr) shift_source else lhs, rhs);
                         try code.append(allocator, word);
                         switch (rd_loc) {
                             .reg => {},
-                            .slot => |slot| try code.append(allocator, encode.sd(rd, .x2, @intCast(spill_base + slot * 8))),
+                            .slot => |slot| try code.append(allocator, sdx(xlen, rd, .x2, @intCast(spill_base + slot * 8))),
                         }
                     }
                 },
@@ -5590,7 +5694,7 @@ fn emitFrame(allocator: std.mem.Allocator, func: *const Function, caps: ModelCap
                     // The `.arith` add arm re-checks the same `fusesIntoNextShiftAdd` gate and emits
                     // the fused `sh{k}add`, so the shift is emitted exactly once (mirrors the mul/fma
                     // skip above). `inst_pos` still advanced from `inst_idx`, so numbering holds.
-                    if (a.op == .shl and fusesIntoNextShiftAdd(func, block_insts, inst_idx, fuse_shift_add)) continue;
+                    if (a.op == .shl and fusesIntoNextShiftAdd(func, block_insts, inst_idx, fuse_shift_add, xlen)) continue;
                     if (isFloat(func, func.valueType(a.lhs))) return error.Unsupported;
                     const result = func.instResult(inst).?;
                     const rs1 = try reloadInt(allocator, &code, alloc, spill_base, a.lhs, inst_pos, spill_scratch1);
@@ -5605,20 +5709,20 @@ fn emitFrame(allocator: std.mem.Allocator, func: *const Function, caps: ModelCap
                     const word = switch (a.op) {
                         .add => if (fits12) encode.addi(rd, rs1, @intCast(a.imm)) else wide_add: {
                             // The IR folds constants wider than RV64's signed 12-bit ADDI.
-                            try loadImm64(allocator, &code, spill_scratch0, @bitCast(a.imm));
+                            try loadImm(allocator, &code, xlen, spill_scratch0, @bitCast(a.imm));
                             break :wide_add encode.add(rd, rs1, spill_scratch0);
                         },
                         .sub => if (a.imm >= -2047 and a.imm <= 2048) encode.addi(rd, rs1, @intCast(-a.imm)) else return error.Unsupported,
                         .bit_and => if (fits12) encode.andi(rd, rs1, @intCast(a.imm)) else return error.Unsupported,
                         .bit_or => if (fits12) encode.ori(rd, rs1, @intCast(a.imm)) else return error.Unsupported,
                         .bit_xor => if (fits12) encode.xori(rd, rs1, @intCast(a.imm)) else return error.Unsupported,
-                        .shl => if (a.imm >= 0 and a.imm <= 63) encode.slli(rd, rs1, @intCast(a.imm)) else return error.Unsupported,
+                        .shl => if (a.imm >= 0 and a.imm < xlen) encode.slli(rd, rs1, @intCast(a.imm)) else return error.Unsupported,
                         .shr => shift_right: {
-                            if (a.imm < 0 or a.imm > 63) return error.Unsupported;
+                            if (a.imm < 0 or a.imm >= xlen) return error.Unsupported;
                             if (caps.tune_c906) {
                                 if (wordShiftImmediate(func, lhs_type, a.imm, rd, rs1)) |word| break :shift_right word;
                             }
-                            const source = try rightShiftSource(allocator, &code, rs1, intBits(func, lhs_type), unsigned);
+                            const source = try extend(allocator, &code, xlen, spill_scratch0, rs1, intBits(func, lhs_type, xlen), unsigned);
                             break :shift_right if (unsigned)
                                 encode.srli(rd, source, @intCast(a.imm))
                             else
@@ -5629,7 +5733,7 @@ fn emitFrame(allocator: std.mem.Allocator, func: *const Function, caps: ModelCap
                     try code.append(allocator, word);
                     switch (rd_loc) {
                         .reg => {},
-                        .slot => |slot| try code.append(allocator, encode.sd(rd, .x2, @intCast(spill_base + slot * 8))),
+                        .slot => |slot| try code.append(allocator, sdx(xlen, rd, .x2, @intCast(spill_base + slot * 8))),
                     }
                 },
                 .iconst => |c| {
@@ -5671,10 +5775,10 @@ fn emitFrame(allocator: std.mem.Allocator, func: *const Function, caps: ModelCap
                         .slot => spill_scratch0,
                     };
 
-                    try loadImm64(allocator, &code, rd, @bitCast(c));
+                    try loadImm(allocator, &code, xlen, rd, @bitCast(c));
                     switch (rd_loc) {
                         .reg => {},
-                        .slot => |slot| try code.append(allocator, encode.sd(rd, .x2, @intCast(spill_base + slot * 8))),
+                        .slot => |slot| try code.append(allocator, sdx(xlen, rd, .x2, @intCast(spill_base + slot * 8))),
                     }
                 },
                 .fconst => |val| {
@@ -5754,7 +5858,7 @@ fn emitFrame(allocator: std.mem.Allocator, func: *const Function, caps: ModelCap
                         try relocs.append(allocator, .{ .offset = hi, .symbol = name, .kind = .got_hi20 });
                         try code.append(allocator, encode.auipc(rd, 0));
                         try relocs.append(allocator, .{ .offset = code.items.len, .symbol = "", .kind = .pcrel_lo12, .pair = hi });
-                        try code.append(allocator, encode.ld(rd, rd, 0));
+                        try code.append(allocator, ldx(xlen, rd, rd, 0));
                     } else {
                         // PC-relative symbol address: `auipc rd, %pcrel_hi(sym)` then
                         // `addi rd, rd, %pcrel_lo(.Lhi)`. The two relocations resolve together.
@@ -5811,6 +5915,7 @@ fn emitFrame(allocator: std.mem.Allocator, func: *const Function, caps: ModelCap
                         continue;
                     }
                     try emitSpillSafeIntSelect(
+                        xlen,
                         allocator,
                         &code,
                         spill_base,
@@ -5867,12 +5972,13 @@ fn emitFrame(allocator: std.mem.Allocator, func: *const Function, caps: ModelCap
                     if (!src_float and !dst_float) {
                         if (!isScalarIntLike(func, src_ty) or !isScalarIntLike(func, dst_ty)) return error.Unsupported;
                         try emitIntReinterpret(
+                            xlen,
                             allocator,
                             &code,
                             spill_base,
                             intLocationAt(alloc, u.value, inst_pos),
                             intLocationAt(alloc, result, inst_pos),
-                            intBits(func, dst_ty),
+                            intBits(func, dst_ty, xlen),
                             isSignedInt(func, dst_ty),
                         );
                         continue;
@@ -5972,8 +6078,8 @@ fn emitFrame(allocator: std.mem.Allocator, func: *const Function, caps: ModelCap
                         // narrowing keeps the low bits. Values live in 64-bit registers, so a widen
                         // shifts the source up to its top bit then arithmetic/logically back down,
                         // which also discards any dirty high bits above the source width.
-                        const src_bits = intBits(func, src_ty);
-                        const dst_bits = intBits(func, dst_ty);
+                        const src_bits = intBits(func, src_ty, xlen);
+                        const dst_bits = intBits(func, dst_ty, xlen);
                         const rs = try reloadInt(allocator, &code, alloc, spill_base, cv.value, inst_pos, spill_scratch1);
                         const rd_loc = intLocationAt(alloc, result, inst_pos);
                         const rd = switch (rd_loc) {
@@ -5983,11 +6089,11 @@ fn emitFrame(allocator: std.mem.Allocator, func: *const Function, caps: ModelCap
                         const widened_load = caps.tune_c906 and isSignedWordLoad(func, cv.value);
                         if (dst_bits > src_bits and func.types.type_kind(src_ty) == .bool) {
                             try code.append(allocator, encode.andi(rd, rs, 1));
-                        } else if (dst_bits > src_bits and src_bits < 64 and !widened_load) {
+                        } else if (dst_bits > src_bits and src_bits < xlen and !widened_load) {
                             if (caps.tune_c906 and src_bits == 32 and !isUnsignedInt(func, src_ty)) {
                                 try code.append(allocator, encode.sextw(rd, rs));
                             } else {
-                                const sh: u6 = @intCast(64 - src_bits);
+                                const sh: u6 = @intCast(xlen - src_bits);
                                 try code.append(allocator, encode.slli(rd, rs, sh));
                                 try code.append(allocator, if (isUnsignedInt(func, src_ty))
                                     encode.srli(rd, rd, sh)
@@ -5999,7 +6105,7 @@ fn emitFrame(allocator: std.mem.Allocator, func: *const Function, caps: ModelCap
                         }
                         switch (rd_loc) {
                             .reg => {},
-                            .slot => |slot| try code.append(allocator, encode.sd(rd, .x2, @intCast(spill_base + slot * 8))),
+                            .slot => |slot| try code.append(allocator, sdx(xlen, rd, .x2, @intCast(spill_base + slot * 8))),
                         }
                     } else if (dst_float) {
                         // An f16 result keeps the 32-bit signed source form.
@@ -6042,7 +6148,7 @@ fn emitFrame(allocator: std.mem.Allocator, func: *const Function, caps: ModelCap
                             try code.append(allocator, if (is64Float(func, src_ty)) encode.fcvt_int_d(rd, rs, format, .rtz) else encode.fcvt_int_s(rd, rs, format, .rtz));
                         }
                         // `fcvt.wu` sign-extends its 32-bit result, and a u32 lives zero-extended.
-                        if (format == .wu and intBits(func, dst_ty) == 32) {
+                        if (format == .wu and intBits(func, dst_ty, xlen) == 32) {
                             try code.append(allocator, encode.slli(rd, rd, 32));
                             try code.append(allocator, encode.srli(rd, rd, 32));
                         }
@@ -6124,11 +6230,11 @@ fn emitFrame(allocator: std.mem.Allocator, func: *const Function, caps: ModelCap
                             .slot => spill_scratch0,
                         };
                         const ty = func.valueType(result);
-                        const word = isWord(func, ty);
-                        const load_word = if (word_only and intBits(func, ty) == 32)
+                        const word = xlen == 32 or isWord(func, ty);
+                        const load_word = if (word_only and intBits(func, ty, xlen) == 32)
                             encode.lw(rd, base, disp)
                         else
-                            intLoadInsn(func, ty, rd, base, disp);
+                            intLoadInsn(func, ty, xlen, rd, base, disp);
                         try code.append(allocator, load_word);
                         // Swap a big-endian 64-bit load to native order.
                         if (!word and endianBig(func, .{ .value = result })) {
@@ -6200,7 +6306,7 @@ fn emitFrame(allocator: std.mem.Allocator, func: *const Function, caps: ModelCap
                             .slot => return error.Unsupported,
                         };
                         const ty = func.valueType(st.value);
-                        const word = isWord(func, ty);
+                        const word = xlen == 32 or isWord(func, ty);
                         // Reverse a big-endian 64-bit value before storing.
                         if (!word and endianBig(func, .{ .inst = inst })) {
                             try code.append(allocator, encode.rev8(scratch_reg, vr));
@@ -6208,7 +6314,7 @@ fn emitFrame(allocator: std.mem.Allocator, func: *const Function, caps: ModelCap
                         } else if (word and endianBig(func, .{ .inst = inst })) {
                             return error.Unsupported; // sub-word byte-swap not yet handled
                         } else {
-                            try code.append(allocator, intStoreInsn(func, ty, vr, base, disp));
+                            try code.append(allocator, intStoreInsn(func, ty, xlen, vr, base, disp));
                         }
                     }
                 },
@@ -6283,8 +6389,11 @@ fn emitFrame(allocator: std.mem.Allocator, func: *const Function, caps: ModelCap
                     }
                 } else {
                     const result = func.instResult(inst).?;
-                    const rs1 = try reloadInt(allocator, &code, alloc, spill_base, cmp.lhs, inst_pos, spill_scratch0);
-                    const rs2 = try reloadInt(allocator, &code, alloc, spill_base, cmp.rhs, inst_pos, spill_scratch1);
+                    const cmp_type = func.valueType(cmp.lhs);
+                    const cmp_bits: u32 = if (xlen == 32) intBits(func, cmp_type, xlen) else xlen;
+                    const zero_ext = !isSignedInt(func, cmp_type);
+                    const rs1 = try extend(allocator, &code, xlen, spill_scratch0, try reloadInt(allocator, &code, alloc, spill_base, cmp.lhs, inst_pos, spill_scratch0), cmp_bits, zero_ext);
+                    const rs2 = try extend(allocator, &code, xlen, spill_scratch1, try reloadInt(allocator, &code, alloc, spill_base, cmp.rhs, inst_pos, spill_scratch1), cmp_bits, zero_ext);
                     const rd_loc = intLocationAt(alloc, result, inst_pos);
                     const rd = switch (rd_loc) {
                         .reg => |r| r,
@@ -6314,7 +6423,7 @@ fn emitFrame(allocator: std.mem.Allocator, func: *const Function, caps: ModelCap
                     }
                     switch (rd_loc) {
                         .reg => {},
-                        .slot => |slot| try code.append(allocator, encode.sd(rd, .x2, @intCast(spill_base + slot * 8))),
+                        .slot => |slot| try code.append(allocator, sdx(xlen, rd, .x2, @intCast(spill_base + slot * 8))),
                     }
                 },
                 .@"if" => |cf| {
@@ -6334,8 +6443,11 @@ fn emitFrame(allocator: std.mem.Allocator, func: *const Function, caps: ModelCap
                     // re-encodes the right instruction.
                     if (inst_idx >= 1 and fuse_cmp_branch and fusesIntoNextIf(func, block_insts, inst_idx - 1)) {
                         const cmp = func.opcode(block_insts[inst_idx - 1]).icmp;
-                        const rl = if (caps.tune_c906 and isLiteralZero(func, cmp.lhs)) .x0 else try reloadInt(allocator, &code, alloc, spill_base, cmp.lhs, inst_pos, spill_scratch0);
-                        const rr = if (caps.tune_c906 and isLiteralZero(func, cmp.rhs)) .x0 else try reloadInt(allocator, &code, alloc, spill_base, cmp.rhs, inst_pos, spill_scratch1);
+                        const cmp_type = func.valueType(cmp.lhs);
+                        const cmp_bits: u32 = if (xlen == 32) intBits(func, cmp_type, xlen) else xlen;
+                        const zero_ext = !isSignedInt(func, cmp_type);
+                        const rl = if (caps.tune_c906 and isLiteralZero(func, cmp.lhs)) .x0 else try extend(allocator, &code, xlen, spill_scratch0, try reloadInt(allocator, &code, alloc, spill_base, cmp.lhs, inst_pos, spill_scratch0), cmp_bits, zero_ext);
+                        const rr = if (caps.tune_c906 and isLiteralZero(func, cmp.rhs)) .x0 else try extend(allocator, &code, xlen, spill_scratch1, try reloadInt(allocator, &code, alloc, spill_base, cmp.rhs, inst_pos, spill_scratch1), cmp_bits, zero_ext);
                         const sel = branchFor(cmp.op, isUnsignedInt(func, func.valueType(cmp.lhs)));
                         const rs1 = if (sel.swap) rr else rl;
                         const rs2 = if (sel.swap) rl else rr;
@@ -6482,15 +6594,15 @@ fn emitFrame(allocator: std.mem.Allocator, func: *const Function, caps: ModelCap
 
                     // Reserve the outgoing stack-argument area (16-byte aligned) and
                     // store the args into it, before shuffling the register args.
-                    const stack_area: i12 = @intCast(alignUp(@intCast(int_stack.items.len * 8), 16));
+                    const stack_area: i12 = @intCast(alignUp(@intCast(int_stack.items.len * xbytes), 16));
                     // Float reloads after the sp drop read the frame at an offset `stack_area` higher.
                     const moved_base = try shiftedFloatSpillBase(float_spill_base, frame_size, stack_area, late_float or anon_float.items.len != 0 or hasFloatStackArg(int_stack.items));
                     if (stack_area != 0) {
                         try code.append(allocator, encode.addi(.x2, .x2, -stack_area));
-                        try storeStackArgs(allocator, &code, alloc, moved_base, inst_pos, fspill0, int_stack.items);
+                        try storeStackArgs(xlen, allocator, &code, alloc, moved_base, inst_pos, fspill0, int_stack.items);
                     }
                     try parallelMoveInt(allocator, &code, int_moves.items, spill_scratch0);
-                    for (int_spilled.items) |s| try code.append(allocator, encode.ld(s.dst, .x2, s.off));
+                    for (int_spilled.items) |s| try code.append(allocator, ldx(xlen, s.dst, .x2, s.off));
 
                     // Float args in integer a-registers (lp64d): bit-copy each into its a-register
                     // now that the integer permutation has read every source register. The float
@@ -6527,7 +6639,7 @@ fn emitFrame(allocator: std.mem.Allocator, func: *const Function, caps: ModelCap
                             }
                         } else switch (intLocationAt(alloc, result, inst_pos)) {
                             .reg => |rd| if (rd != .x10) try code.append(allocator, encode.addi(rd, .x10, 0)),
-                            .slot => |slot| try code.append(allocator, encode.sd(.x10, .x2, @intCast(spill_base + slot * 8))),
+                            .slot => |slot| try code.append(allocator, sdx(xlen, .x10, .x2, @intCast(spill_base + slot * 8))),
                         }
                     }
                     if (c.ret_dest) |dest| {
@@ -6614,7 +6726,7 @@ fn emitFrame(allocator: std.mem.Allocator, func: *const Function, caps: ModelCap
                             try code.append(allocator, encode.fmvs_x_ps(rd, vs, @intCast(ex.index)));
                             switch (rd_loc) {
                                 .reg => {},
-                                .slot => |slot| try code.append(allocator, encode.sd(rd, .x2, @intCast(spill_base + slot * 8))),
+                                .slot => |slot| try code.append(allocator, sdx(xlen, rd, .x2, @intCast(spill_base + slot * 8))),
                             }
                         } else {
                             // Packed-single lane extract: extract to a GPR (`fmvs.x.ps`), then move
@@ -7248,14 +7360,14 @@ fn emitFrame(allocator: std.mem.Allocator, func: *const Function, caps: ModelCap
                     if (int_stack.items.len != 0 and int_spilled.items.len != 0) return error.Unsupported;
                     if (!late_float) try emitFloatArgMoves(allocator, &code, alloc, float_spill_base, inst_pos, fspill0, float_moves.items);
 
-                    const stack_area: i12 = @intCast(alignUp(@intCast(int_stack.items.len * 8), 16));
+                    const stack_area: i12 = @intCast(alignUp(@intCast(int_stack.items.len * xbytes), 16));
                     const moved_base = try shiftedFloatSpillBase(float_spill_base, frame_size, stack_area, late_float);
                     if (stack_area != 0) {
                         try code.append(allocator, encode.addi(.x2, .x2, -stack_area));
-                        try storeStackArgs(allocator, &code, alloc, moved_base, inst_pos, fspill0, int_stack.items);
+                        try storeStackArgs(xlen, allocator, &code, alloc, moved_base, inst_pos, fspill0, int_stack.items);
                     }
                     try parallelMoveInt(allocator, &code, int_moves.items, spill_scratch0);
-                    for (int_spilled.items) |s| try code.append(allocator, encode.ld(s.dst, .x2, s.off));
+                    for (int_spilled.items) |s| try code.append(allocator, ldx(xlen, s.dst, .x2, s.off));
                     for (late_moves.items) |lm| {
                         const src = try reloadFloat(allocator, &code, alloc, moved_base, lm.arg, inst_pos, lm.d64, fspill0);
                         try code.append(allocator, if (lm.d64) encode.fmv_x_d(lm.dst, src) else encode.fmv_x_w(lm.dst, src));
@@ -7286,7 +7398,7 @@ fn emitFrame(allocator: std.mem.Allocator, func: *const Function, caps: ModelCap
                             }
                         } else switch (intLocationAt(alloc, result, inst_pos)) {
                             .reg => |rd| if (rd != .x10) try code.append(allocator, encode.addi(rd, .x10, 0)),
-                            .slot => |slot| try code.append(allocator, encode.sd(.x10, .x2, @intCast(spill_base + slot * 8))),
+                            .slot => |slot| try code.append(allocator, sdx(xlen, .x10, .x2, @intCast(spill_base + slot * 8))),
                         }
                     }
                     if (cl.ret_dest) |dest| {
@@ -7330,7 +7442,7 @@ fn emitFrame(allocator: std.mem.Allocator, func: *const Function, caps: ModelCap
                             .reg => |r| r,
                             .slot => return error.Unsupported, // a spilled va_arg result is unmodeled (resident in every current case)
                         };
-                        try code.append(allocator, intLoadInsn(func, func.valueType(result), rd, spill_scratch1, 0)); // result = *p
+                        try code.append(allocator, intLoadInsn(func, func.valueType(result), xlen, rd, spill_scratch1, 0)); // result = *p
                     }
                     // Advance: `*list = p + 8`. p (spill_scratch1) is dead after the load, so reuse it.
                     try code.append(allocator, encode.addi(spill_scratch1, spill_scratch1, 8));
@@ -7354,7 +7466,7 @@ fn emitFrame(allocator: std.mem.Allocator, func: *const Function, caps: ModelCap
         while (action_cursor < alloc.actions.items.len and alloc.actions.items[action_cursor].at <= term_pos) {
             const act = alloc.actions.items[action_cursor];
             std.debug.assert(act.at == term_pos); // only terminator-position actions remain here
-            try emitSplitAction(allocator, &code, func, spill_base, float_spill_base, vspill_base, vpu_vspill_base, vpu_pack_base, vpu, act);
+            try emitSplitAction(xlen, allocator, &code, func, spill_base, float_spill_base, vspill_base, vpu_vspill_base, vpu_pack_base, vpu, act);
             action_cursor += 1;
         }
         if (!exited) {
@@ -7380,9 +7492,12 @@ fn emitFrame(allocator: std.mem.Allocator, func: *const Function, caps: ModelCap
                                 if (fr != .f10) try code.append(allocator, if (d) encode.fmv_d(.f10, fr) else encode.fmv_s(.f10, fr));
                             } else {
                                 const r = try reloadInt(allocator, &code, alloc, spill_base, v, term_pos, spill_scratch0);
-                                if (caps.tune_c906 and intBits(func, func.valueType(v)) == 32) {
+                                if (caps.tune_c906 and intBits(func, func.valueType(v), xlen) == 32) {
                                     // LP64D sign-extends word-sized returns, including unsigned int.
                                     try code.append(allocator, encode.sextw(.x10, r));
+                                } else if (xlen == 32 and intBits(func, func.valueType(v), xlen) < 32) {
+                                    // ilp32 returns a narrow value extended by its signedness.
+                                    _ = try extend(allocator, &code, xlen, .x10, r, intBits(func, func.valueType(v), xlen), !isSignedInt(func, func.valueType(v)));
                                 } else if (r != .x10) {
                                     try code.append(allocator, encode.addi(.x10, r, 0));
                                 }
@@ -7439,8 +7554,8 @@ fn emitFrame(allocator: std.mem.Allocator, func: *const Function, caps: ModelCap
                         },
                     }
                     // Epilogue: restore ra and the callee-saved registers, close the frame.
-                    if (non_leaf) try code.append(allocator, encode.ld(.x1, .x2, ra_off)); // restore ra
-                    for (used_saved.items) |sv| try code.append(allocator, encode.ld(sv.reg, .x2, sv.off));
+                    if (non_leaf) try code.append(allocator, ldx(xlen, .x1, .x2, ra_off)); // restore ra
+                    for (used_saved.items) |sv| try code.append(allocator, ldx(xlen, sv.reg, .x2, sv.off));
                     // Restore the callee-saved floats with the width they were saved with: flw in vpu
                     // mode (fp32 only, sw-sysemu has no 64-bit fld), fld otherwise (an f64 may live there).
                     for (used_float_saved.items) |sv| try code.append(allocator, if (vpu) encode.flw(sv.reg, .x2, sv.off) else encode.fld(sv.reg, .x2, sv.off));
@@ -7575,7 +7690,7 @@ fn emitFrame(allocator: std.mem.Allocator, func: *const Function, caps: ModelCap
                     // move that follows may clobber - before being stored into the param's slot.
                     for (int_stores.items) |s| {
                         const ar = try reloadInt(allocator, &code, alloc, spill_base, s.arg, term_pos, spill_scratch1);
-                        try code.append(allocator, encode.sd(ar, .x2, s.off));
+                        try code.append(allocator, sdx(xlen, ar, .x2, s.off));
                     }
 
                     try parallelMoveInt(allocator, &code, int_moves.items, spill_scratch0);
@@ -7719,6 +7834,16 @@ fn emitFrame(allocator: std.mem.Allocator, func: *const Function, caps: ModelCap
             // exactly as before.
             if (!reachable[bi]) continue;
             block_start[bi] = block_start[bi] + extraBeforeWord(fixups.items, long, block_start[bi]);
+        }
+
+        // Relocation sites and line rows name words of the old layout. Move each by the words
+        // inserted before it.
+        for (relocs.items) |*r| {
+            r.offset += extraBeforeWord(fixups.items, long, r.offset);
+            r.pair += extraBeforeWord(fixups.items, long, r.pair);
+        }
+        for (lines.items) |*row| {
+            row.offset += @intCast(extraBeforeWord(fixups.items, long, row.offset / 4) * 4);
         }
 
         // Move the relaxed image into `code`/`fixups`. Neutralize the temporaries' error
@@ -9424,6 +9549,7 @@ test "integer select emission reloads spilled condition arms and result" {
     var code: std.ArrayList(u32) = .empty;
     defer code.deinit(allocator);
     try emitSpillSafeIntSelect(
+        64,
         allocator,
         &code,
         spill_base,
@@ -9461,7 +9587,7 @@ test "emitSplitAction .slot_to_slot expands to reload+store through the int scra
     // A non-zero `spill_base` (as a real frame would have) proves the offset math threads through.
     const spill_base: u32 = 4;
     const act = SplitAction{ .at = 0, .kind = .slot_to_slot, .class = 0, .value = v, .slot = 5, .move_from_slot = 2 };
-    try emitSplitAction(allocator, &code, &func, spill_base, 0, 0, 0, 0, false, act);
+    try emitSplitAction(64, allocator, &code, &func, spill_base, 0, 0, 0, 0, false, act);
 
     var expected: std.ArrayList(u32) = .empty;
     defer expected.deinit(allocator);
@@ -9483,7 +9609,7 @@ test "emitSplitAction .slot_to_slot expands to reload+store through the float sc
     defer code.deinit(allocator);
     const float_spill_base: u32 = 8;
     const act = SplitAction{ .at = 0, .kind = .slot_to_slot, .class = 1, .value = v, .slot = 1, .move_from_slot = 3 };
-    try emitSplitAction(allocator, &code, &func, 0, float_spill_base, 0, 0, 0, false, act);
+    try emitSplitAction(64, allocator, &code, &func, 0, float_spill_base, 0, 0, 0, false, act);
 
     var expected: std.ArrayList(u32) = .empty;
     defer expected.deinit(allocator);
@@ -9507,7 +9633,7 @@ test "emitSplitAction .slot_to_slot expands to reload+store through the vpu-mode
     const act = SplitAction{ .at = 0, .kind = .slot_to_slot, .class = 1, .value = v, .slot = 2, .move_from_slot = 0 };
     // `vpu = true` selects `float_spill_scratch0_vpu` (f8) over the non-vpu `float_scratch` (f31),
     // since f31 sits inside the vpu vector partition (f16..f31) in vpu mode.
-    try emitSplitAction(allocator, &code, &func, 0, float_spill_base, 0, 0, 0, true, act);
+    try emitSplitAction(64, allocator, &code, &func, 0, float_spill_base, 0, 0, 0, true, act);
 
     var expected: std.ArrayList(u32) = .empty;
     defer expected.deinit(allocator);
@@ -9530,7 +9656,7 @@ test "emitSplitAction .slot_to_slot round-trips an RVV <4 x f32> vector through 
     defer code.deinit(allocator);
     const vspill_base: u32 = 16;
     const act = SplitAction{ .at = 0, .kind = .slot_to_slot, .class = 2, .value = v, .slot = 3, .move_from_slot = 1 };
-    try emitSplitAction(allocator, &code, &func, 0, 0, vspill_base, 0, 0, false, act);
+    try emitSplitAction(64, allocator, &code, &func, 0, 0, vspill_base, 0, 0, false, act);
 
     var expected: std.ArrayList(u32) = .empty;
     defer expected.deinit(allocator);
@@ -9555,7 +9681,7 @@ test "emitSplitAction .slot_to_slot round-trips an et-soc VPU <8 x f32> vector t
     defer code.deinit(allocator);
     const vpu_vspill_base: u32 = 32;
     const act = SplitAction{ .at = 0, .kind = .slot_to_slot, .class = 3, .value = v, .slot = 2, .move_from_slot = 0 };
-    try emitSplitAction(allocator, &code, &func, 0, 0, 0, vpu_vspill_base, 0, true, act);
+    try emitSplitAction(64, allocator, &code, &func, 0, 0, 0, vpu_vspill_base, 0, true, act);
 
     var expected: std.ArrayList(u32) = .empty;
     defer expected.deinit(allocator);
@@ -9632,4 +9758,159 @@ test "an atomic is rejected, not dropped like a prefetch" {
 
         try std.testing.expectError(error.Unsupported, selectFunction(allocator, &func));
     }
+}
+
+const rv32_caps: ModelCaps = .{ .xlen = 32, .mul = false };
+
+const Rv32Case = enum {
+    wide_int,
+    ret_wide,
+    float,
+    vector,
+    aggregate,
+    array,
+    slice,
+    atomic,
+    barrier,
+    matmul,
+    dot,
+    low_float,
+    nvfp4,
+    variadic,
+    sret,
+    variadic_call,
+    mul,
+    div,
+    rem,
+    mul_imm,
+};
+
+/// A function over an i32 and a pointer. With `bad` set it holds one thing an RV32 target cannot lower.
+fn buildRv32Case(func: *Function, case: Rv32Case, bad: bool) !void {
+    const i32_t = try func.types.intern(.{ .int = .{ .signedness = .signed, .bits = 32 } });
+    const ptr_t = try func.types.ptrGlobal();
+    const e = try func.appendBlock();
+    const x = try func.appendBlockParam(e, i32_t);
+    const p = try func.appendBlockParam(e, ptr_t);
+    var result = x;
+    switch (case) {
+        .wide_int => result = try func.appendBlockParam(e, if (bad) try func.types.intern(.{ .int = .{ .signedness = .signed, .bits = 64 } }) else i32_t),
+        .ret_wide => result = try func.appendInst(e, if (bad) try func.types.intern(.{ .int = .{ .signedness = .unsigned, .bits = 64 } }) else i32_t, .{ .iconst = 5 }),
+        .float => result = try func.appendBlockParam(e, if (bad) try func.types.intern(.{ .float = .f32 }) else i32_t),
+        .vector => result = try func.appendBlockParam(e, if (bad) try func.types.intern(.{ .vector = .{ .len = 4, .elem = i32_t } }) else i32_t),
+        .aggregate => result = try func.appendBlockParam(e, if (bad) try func.types.intern(.{ .@"struct" = &.{ i32_t, i32_t } }) else i32_t),
+        .array => result = try func.appendBlockParam(e, if (bad) try func.types.intern(.{ .array = .{ .len = 4, .elem = i32_t } }) else i32_t),
+        .slice => result = try func.appendBlockParam(e, if (bad) try func.types.intern(.{ .slice = .{ .elem = i32_t } }) else i32_t),
+        .atomic => if (bad) {
+            try func.appendAtomicRmwStmt(e, .{ .op = .add, .ptr = p, .value = x, .ordering = .relaxed, .scope = .device });
+        } else try func.appendStore(e, x, p),
+        .barrier => if (bad) try func.appendBarrier(e, .workgroup) else try func.appendStore(e, x, p),
+        .matmul => if (bad) try func.appendMatmul(e, p, p, p, 2, 2, 2, .int8, false) else try func.appendStore(e, x, p),
+        .dot => result = if (bad) try func.appendDot(e, x, x, x) else try func.appendInst(e, i32_t, .{ .arith = .{ .op = .add, .lhs = x, .rhs = x } }),
+        .low_float => result = if (bad) try func.appendInst(e, i32_t, .{ .decode_low_float = .{ .value = x, .format = .bf16 } }) else try func.appendInst(e, i32_t, .{ .arith = .{ .op = .add, .lhs = x, .rhs = x } }),
+        .nvfp4 => result = if (bad) try func.appendInst(e, i32_t, .{ .dequantize_nvfp4 = .{ .value = x, .block_scale = x, .global_scale = x, .block_application = .multiply, .global_application = .multiply } }) else try func.appendInst(e, i32_t, .{ .arith = .{ .op = .add, .lhs = x, .rhs = x } }),
+        .variadic => func.is_variadic = bad,
+        .sret => func.sret = bad,
+        .variadic_call => if (bad) {
+            try func.appendVoidCallV(e, "f", &.{ x, x }, 1);
+        } else try func.appendVoidCall(e, "f", &.{ x, x }),
+        .mul => result = try func.appendInst(e, i32_t, .{ .arith = .{ .op = if (bad) .mul else .add, .lhs = x, .rhs = x } }),
+        .div => result = try func.appendInst(e, i32_t, .{ .arith = .{ .op = if (bad) .div else .sub, .lhs = x, .rhs = x } }),
+        .rem => result = try func.appendInst(e, i32_t, .{ .arith = .{ .op = if (bad) .rem else .bit_xor, .lhs = x, .rhs = x } }),
+        .mul_imm => result = try func.appendArithImm(e, i32_t, if (bad) .mul else .add, x, 3),
+    }
+    func.setTerminator(e, .{ .ret = ir.function.Ret.one(result) });
+}
+
+test "the RV32 check refuses each forbidden group and accepts the function without it" {
+    const allocator = std.testing.allocator;
+    inline for (std.meta.tags(Rv32Case)) |case| {
+        var bad = Function.init(allocator);
+        defer bad.deinit();
+        try buildRv32Case(&bad, case, true);
+        try std.testing.expectError(error.Unsupported, compileFunction(allocator, &bad, rv32_caps));
+
+        var good = Function.init(allocator);
+        defer good.deinit();
+        try buildRv32Case(&good, case, false);
+        var compiled = try compileFunction(allocator, &good, rv32_caps);
+        compiled.deinit(allocator);
+    }
+}
+
+test "the RV32 check refuses multiply, divide and remainder only without the M extension" {
+    const allocator = std.testing.allocator;
+    for ([_]Rv32Case{ .mul, .div, .rem }) |case| {
+        var func = Function.init(allocator);
+        defer func.deinit();
+        try buildRv32Case(&func, case, true);
+        var compiled = try compileFunction(allocator, &func, .{ .xlen = 32 });
+        compiled.deinit(allocator);
+    }
+}
+
+test "the RV32 check refuses an integer constant that fits neither i32 nor u32" {
+    const allocator = std.testing.allocator;
+    const cases = [_]struct { value: i64, ok: bool }{
+        .{ .value = 0x1_0000_0000, .ok = false },
+        .{ .value = -0x8000_0001, .ok = false },
+        .{ .value = 0xFFFF_FFFF, .ok = true },
+        .{ .value = 0x7FFF_FFFF, .ok = true },
+        .{ .value = -0x8000_0000, .ok = true },
+    };
+    for (cases) |c| {
+        for ([_]bool{ false, true }) |as_imm| {
+            var func = Function.init(allocator);
+            defer func.deinit();
+            const u32_t = try func.types.intern(.{ .int = .{ .signedness = .unsigned, .bits = 32 } });
+            const e = try func.appendBlock();
+            const x = try func.appendBlockParam(e, u32_t);
+            const r = if (as_imm)
+                try func.appendArithImm(e, u32_t, .add, x, c.value)
+            else
+                try func.appendInst(e, u32_t, .{ .iconst = c.value });
+            func.setTerminator(e, .{ .ret = ir.function.Ret.one(r) });
+            if (c.ok) {
+                var compiled = try compileFunction(allocator, &func, rv32_caps);
+                compiled.deinit(allocator);
+            } else {
+                try std.testing.expectError(error.Unsupported, compileFunction(allocator, &func, rv32_caps));
+            }
+        }
+    }
+}
+
+test "the RV32 check does not run for xlen 64" {
+    const allocator = std.testing.allocator;
+    var func = Function.init(allocator);
+    defer func.deinit();
+    const i64_t = try func.types.intern(.{ .int = .{ .signedness = .signed, .bits = 64 } });
+    const f64_t = try func.types.intern(.{ .float = .f64 });
+    const e = try func.appendBlock();
+    const a = try func.appendBlockParam(e, i64_t);
+    const f = try func.appendBlockParam(e, f64_t);
+    const g = try func.appendInst(e, f64_t, .{ .arith = .{ .op = .add, .lhs = f, .rhs = f } });
+    _ = g;
+    func.setTerminator(e, .{ .ret = ir.function.Ret.one(a) });
+    var compiled = try compileFunction(allocator, &func, .{});
+    compiled.deinit(allocator);
+}
+
+test "capsForModel gives xlen 64 with mul and no Tenstorrent words to every RV64 model" {
+    inline for (std.meta.tags(mm.Microarch)) |t| {
+        const m = mm.modelFor(t);
+        if (m.arch == .riscv64 and m.features.riscv64.rv64) {
+            const caps = capsForModel(m);
+            try std.testing.expectEqual(@as(u7, 64), caps.xlen);
+            try std.testing.expect(caps.mul);
+            try std.testing.expect(!caps.ttinsn);
+        }
+    }
+}
+
+test "capsForModel reads tt-blackhole as an RV32 core with multiply and Tenstorrent words" {
+    const caps = capsForModel(mm.modelFor(.@"tt-blackhole"));
+    try std.testing.expectEqual(@as(u7, 32), caps.xlen);
+    try std.testing.expect(caps.mul);
+    try std.testing.expect(caps.ttinsn);
 }
