@@ -387,6 +387,15 @@ fn computeConvergence(allocator: std.mem.Allocator, func: *const Function, uni: 
 }
 
 /// Whether `block` holds a `barrier` instruction.
+fn blockHasCollective(func: *const Function, bi: usize) bool {
+    if (blockHasBarrier(func, bi)) return true;
+    for (func.blockInsts(@as(Block, @fromBackingInt(@intCast(bi))))) |inst| {
+        const op = func.opcode(inst);
+        if (op == .call and (gpu.warp.parse(func.symbolName(op.call.symbol)) != null or gpu.warp.parseTile(func.symbolName(op.call.symbol)) != null)) return true;
+    }
+    return false;
+}
+
 fn blockHasBarrier(func: *const Function, bi: usize) bool {
     for (func.blockInsts(@as(Block, @fromBackingInt(@intCast(bi))))) |inst| {
         if (func.opcode(inst) == .barrier) return true;
@@ -508,7 +517,7 @@ fn checkBarrierConvergence(allocator: std.mem.Allocator, func: *const Function, 
 
     var any = false;
     for (0..n) |bi| {
-        if (blockHasBarrier(func, bi)) {
+        if (blockHasCollective(func, bi)) {
             any = true;
             break;
         }
@@ -528,7 +537,7 @@ fn checkBarrierConvergence(allocator: std.mem.Allocator, func: *const Function, 
         const merge: ?usize = if (conv.bar_at_if[ai] != null) @backingInt(conv.merge_of_if[ai]) else null;
 
         for (0..n) |b| {
-            if (!blockHasBarrier(func, b)) continue;
+            if (!blockHasCollective(func, b)) continue;
             // The branch sits at the END of block A, so A's own instructions run with the warp
             // still whole.
             if (b == ai) continue;
@@ -762,6 +771,9 @@ fn compileShaderOwned(allocator: std.mem.Allocator, func: *Function, stage: Stag
     var math = MathLowering.init(allocator);
     defer math.deinit();
     try math.scan(func, &max_reg);
+    var mma_base: ?u8 = null;
+    var scaled_base: ?u8 = null;
+    var gemv_base: ?u8 = null;
 
     var code: std.ArrayList(Inst) = .empty;
     defer code.deinit(allocator);
@@ -1072,6 +1084,13 @@ fn compileShaderOwned(allocator: std.mem.Allocator, func: *Function, stage: Stag
             try code.append(allocator, encode.bsync(bar, .{ .stall = 1 }));
         }
         var terminated = false;
+        var next_part: usize = 0;
+        var scaled_part: usize = 0;
+        var matrix_args: []const Value = undefined;
+        var matrix_kind: gpu.warp.Kind = undefined;
+        var tile_index: usize = 0;
+        var tile_addr: Value = undefined;
+        var tile_start: gpu.warp.Tile = undefined;
 
         // Positions follow `wimmer.buildIntervals`: one for the parameter row, one per
         // instruction and one for the terminator.
@@ -1079,6 +1098,145 @@ fn compileShaderOwned(allocator: std.mem.Allocator, func: *Function, stage: Stag
         for (func.blockInsts(block)) |inst| {
             try replayRoute(allocator, func, &route, &loc, &code, emit_pos);
             emit_pos += 1;
+            const op = func.opcode(inst);
+            if (scaled_part == 0 and tile_index == 0 and op == .call and std.mem.eql(u8, func.symbolName(op.call.symbol), "vulcan.nvidia.stage_tile")) {
+                const size = gpu.attrs.localSize(func);
+                if ((size[0] != 64 and size[0] != 128) or size[1] != 1 or size[2] != 1 or next_part != 0 or op.call.is_variadic or op.call.sret or op.call.ret_dest != null) return error.Unsupported;
+                const args = func.valueList(op.call.args);
+                if (args.len != 2 or !isSharedPtr(func, args[0]) or ptrSpace(func, args[1]) != .global or stage != .compute) return error.Unsupported;
+                try reserveMatrixGroup(&mma_base, &max_reg);
+                const width: encode.MemType = if (gpu.attrs.localSize(func)[0] == 64) .b128 else .b64;
+                try code.append(allocator, encode.ldg(mma_base.?, gprOf(loc, args[1]), width, .{}));
+                try code.append(allocator, encode.sts(gprOf(loc, args[0]), mma_base.?, width, .{}));
+                continue;
+            }
+            if (op == .call and std.mem.startsWith(u8, func.symbolName(op.call.symbol), "vulcan.nvidia.scaled_imma4.")) {
+                const name = func.symbolName(op.call.symbol);
+                const args = func.valueList(op.call.args);
+                const dst = func.instResult(inst) orelse return error.Unsupported;
+                if (next_part != 0 or tile_index != 0 or stage != .compute or args.len != 8 or name.len != "vulcan.nvidia.scaled_imma4.0".len or name[name.len - 1] != '0' + scaled_part) return error.Unsupported;
+                if (op.call.is_variadic or op.call.sret or op.call.ret_dest != null or gpu.attrs.localSize(func)[0] == 0 or gpu.attrs.localSize(func)[0] % 32 != 0) return error.Unsupported;
+                const ty = func.types.type_kind(func.valueType(dst));
+                if (ty != .float or ty.float != .f32) return error.Unsupported;
+                for (args[4..]) |v| if (func.valueType(v) != func.valueType(dst)) return error.Unsupported;
+                if (scaled_part == 0) {
+                    if (ptrSpace(func, args[0]) != .global or ptrSpace(func, args[2]) != .global or ptrSpace(func, args[3]) != .global) return error.Unsupported;
+                    const sm = isSharedPtr(func, args[1]);
+                    if (!sm and ptrSpace(func, args[1]) != .global) return error.Unsupported;
+                    if (scaled_base == null) {
+                        const first = std.mem.alignForward(u32, @as(u32, max_reg) + 1, 4);
+                        if (first + 64 + hw_reserved_regs > 256) return error.Unsupported;
+                        scaled_base = @intCast(first);
+                        max_reg = @intCast(first + 63);
+                    }
+                    matrix_args = args;
+                    var regs: [8]u8 = undefined;
+                    for (&regs, args) |*r, v| r.* = gprOf(loc, v);
+                    try emitScaledImma4(allocator, &code, scaled_base.?, regs, sm);
+                } else if (!std.mem.eql(Value, args, matrix_args)) return error.Unsupported;
+                try code.append(allocator, encode.movReg(gprOf(loc, dst), scaled_base.? + 60 + @as(u8, @intCast(scaled_part)), .{}));
+                try storeFirstSlot(allocator, func, &code, &route, dst);
+                scaled_part = (scaled_part + 1) % 4;
+                continue;
+            }
+            if (scaled_part != 0) return error.Unsupported;
+            if (op == .call) if (gpu.warp.parseTile(func.symbolName(op.call.symbol))) |part| {
+                const args = func.valueList(op.call.args);
+                const dst = func.instResult(inst) orelse return error.Unsupported;
+                if (stage != .compute or gpu.attrs.localSize(func)[0] == 0 or gpu.attrs.localSize(func)[0] % 32 != 0 or args.len != 1 or !isSharedPtr(func, args[0]) or !gpu.warp.word(func, dst) or next_part != 0 or part.index != tile_index or op.call.is_variadic or op.call.sret or op.call.ret_dest != null) return error.Unsupported;
+                if (tile_index == 0) {
+                    try reserveMatrixGroup(&mma_base, &max_reg);
+                    tile_start = part;
+                    tile_addr = args[0];
+                    const count: encode.LdsmCount = switch (part.count) {
+                        1 => .x1,
+                        2 => .x2,
+                        4 => .x4,
+                        else => unreachable,
+                    };
+                    try code.append(allocator, encode.ldsm(mma_base.?, gprOf(loc, tile_addr), count, part.transpose, .{}));
+                } else if (tile_addr != args[0] or part.count != tile_start.count or part.transpose != tile_start.transpose) return error.Unsupported;
+                try code.append(allocator, encode.movReg(gprOf(loc, dst), mma_base.? + @as(u8, @intCast(part.index)), .{}));
+                try storeFirstSlot(allocator, func, &code, &route, dst);
+                tile_index = (tile_index + 1) % part.count;
+                continue;
+            };
+            if (tile_index != 0) return error.Unsupported;
+            if (op == .call) if (gpu.warp.parse(func.symbolName(op.call.symbol))) |part| {
+                const args = func.valueList(op.call.args);
+                const dst = func.instResult(inst) orelse return error.Unsupported;
+                if (stage != .compute or gpu.attrs.localSize(func)[0] == 0 or gpu.attrs.localSize(func)[0] % 32 != 0 or !gpu.warp.valid(func, args, part.kind) or !gpu.warp.result(func, dst, part.kind) or op.call.is_variadic or op.call.sret or op.call.ret_dest != null) return error.Unsupported;
+                if (part.index != next_part) return error.Unsupported;
+                if (next_part == 0) {
+                    // Allocate one aligned A4/C4/B2 group outside the scalar
+                    // intervals. D aliases C only for the duration of the MMA.
+                    try reserveMatrixGroup(&mma_base, &max_reg);
+                    matrix_args = args;
+                    matrix_kind = part.kind;
+                    const r = mma_base.?;
+                    for (args[0..10], [_]u8{ 0, 1, 2, 3, 8, 9, 4, 5, 6, 7 }) |v, i| try code.append(allocator, encode.movReg(r + i, gprOf(loc, v), .{}));
+                    const instruction = switch (part.kind) {
+                        .s8, .u8 => blk: {
+                            const operand = encode.ImmaOperand{ .signed = part.kind == .s8 };
+                            break :blk encode.imma(r + 4, r, r + 8, r + 4, .m16n8k32, operand, operand, false, .{});
+                        },
+                        .half => encode.hmma(r + 4, r, r + 8, r + 4, .m16n8k16, .f32, .{}),
+                        .bf16 => encode.hmmaBf16(r + 4, r, r + 8, r + 4, .{}),
+                        .nvfp4 => encode.ommaNvFp4(r + 4, r, r + 8, r + 4, gprOf(loc, args[10]), gprOf(loc, args[11]), .{}),
+                        .mxfp4 => encode.ommaMxFp4(r + 4, r, r + 8, r + 4, gprOf(loc, args[10]), gprOf(loc, args[11]), .{}),
+                    };
+                    try code.append(allocator, instruction);
+
+                    try code.append(allocator, encode.nop(.{ .stall = 13 }));
+                } else if (part.kind != matrix_kind or !std.mem.eql(Value, args, matrix_args)) return error.Unsupported;
+                try code.append(allocator, encode.movReg(gprOf(loc, dst), mma_base.? + 4 + @as(u8, @intCast(part.index)), .{}));
+                try storeFirstSlot(allocator, func, &code, &route, dst);
+                next_part = (next_part + 1) % 4;
+                continue;
+            };
+            if (next_part != 0) return error.Unsupported;
+            const paired_gemv = op == .call and std.mem.eql(u8, func.symbolName(op.call.symbol), @import("nvfp4.zig").gemv_pair_symbol);
+            if (paired_gemv or (op == .call and std.mem.eql(u8, func.symbolName(op.call.symbol), @import("nvfp4.zig").gemv_symbol))) {
+                const args = func.valueList(op.call.args);
+                if (stage != .compute or args.len != 6 or func.instResult(inst) != null or op.call.is_variadic or op.call.sret or op.call.ret_dest != null) return error.Unsupported;
+                const size = gpu.attrs.localSize(func);
+                if (size[0] == 0 or size[0] % 32 != 0) return error.Unsupported;
+                for (args[0..5]) |arg| if (ptrSpace(func, arg) != .global) return error.Unsupported;
+                const n = func.opcode(func.definingInst(args[5]) orelse return error.Unsupported);
+                if (n != .iconst or n.iconst < 1 or n.iconst > 256) return error.Unsupported;
+                if (gemv_base == null) {
+                    const start = std.mem.alignForward(u32, @as(u32, max_reg) + 1, 4);
+                    if (start + 36 + hw_reserved_regs > 256) return error.Unsupported;
+                    gemv_base = @intCast(start);
+                    max_reg = @intCast(start + 35);
+                }
+                var ptrs: [5]u8 = undefined;
+                for (&ptrs, args[0..5]) |*reg, arg| reg.* = gprOf(loc, arg);
+                try emitNvFp4Gemv(allocator, &code, gemv_base.?, ptrs, @intCast(n.iconst), paired_gemv);
+                continue;
+            }
+            if (op == .call and std.mem.eql(u8, func.symbolName(op.call.symbol), @import("nvfp4.zig").mma_symbol)) {
+                const args = func.valueList(op.call.args);
+                if (stage != .compute or args.len != 6 or func.instResult(inst) != null or op.call.is_variadic or op.call.sret or op.call.ret_dest != null) return error.Unsupported;
+                const size = gpu.attrs.localSize(func);
+                if (size[0] == 0 or size[0] % 32 != 0) return error.Unsupported;
+                for (args[0..4]) |arg| if (ptrSpace(func, arg) != .global) return error.Unsupported;
+                for (args[4..]) |arg| {
+                    const t = func.types.type_kind(func.valueType(arg));
+                    if (t != .int or t.int.bits != 32 or t.int.signedness != .unsigned) return error.Unsupported;
+                }
+                // Reserve aligned fragments above Wimmer's live registers, once
+                // per kernel. OMMA writes the four accumulator registers in place.
+                try reserveMatrixGroup(&mma_base, &max_reg);
+                const r = mma_base.?;
+                try code.append(allocator, encode.ldg(r, gprOf(loc, args[1]), .b128, .{}));
+                try code.append(allocator, encode.ldg(r + 8, gprOf(loc, args[2]), .b64, .{}));
+                try code.append(allocator, encode.ldg(r + 4, gprOf(loc, args[3]), .b128, .{}));
+                try code.append(allocator, encode.ommaNvFp4(r + 4, r, r + 8, r + 4, gprOf(loc, args[4]), gprOf(loc, args[5]), .{}));
+                try code.append(allocator, encode.nop(.{ .stall = 13 }));
+                try code.append(allocator, encode.stg(gprOf(loc, args[0]), r + 4, .b128, .{}));
+                continue;
+            }
             try lowerInst(allocator, func, stage, &loc, &code, &tex, &deriv, &math, &shared, &disp, &fma, &pred_fold, &uniform_params, inst);
             if (func.instResult(inst)) |r| try storeFirstSlot(allocator, func, &code, &route, r);
             if (func.opcode(inst) == .@"if") {
@@ -1100,6 +1258,9 @@ fn compileShaderOwned(allocator: std.mem.Allocator, func: *Function, stage: Stag
         try replayRoute(allocator, func, &route, &loc, &code, emit_pos);
         emit_pos += 1;
 
+        if (next_part != 0) return error.Unsupported;
+        if (scaled_part != 0) return error.Unsupported;
+        if (tile_index != 0) return error.Unsupported;
         if (!terminated) switch (func.terminator(block) orelse ir.function.Terminator{ .ret = ir.function.Ret.none() }) {
             .ret => |r| {
                 switch (r.count) {
@@ -1236,6 +1397,14 @@ fn regCount(max_reg: u8) u32 {
 
 /// The top GPRs of each thread's allocation that the hardware keeps for itself. See `regCount`.
 const hw_reserved_regs: u32 = 2;
+
+fn reserveMatrixGroup(base: *?u8, high: *u8) Error!void {
+    if (base.* != null) return;
+    const start = std.mem.alignForward(u32, @as(u32, high.*) + 1, 4);
+    if (start + 10 + hw_reserved_regs > 256) return error.Unsupported;
+    base.* = @intCast(start);
+    high.* = @intCast(start + 9);
+}
 
 fn gprOf(loc: std.AutoHashMapUnmanaged(Value, Loc), v: Value) u8 {
     return switch (loc.get(v).?) {
@@ -2497,6 +2666,12 @@ fn isFmaWidth(func: *const Function, v: Value) bool {
 /// until the negate bits are read out of a real ptxas encoding and tested.
 fn scanFma(allocator: std.mem.Allocator, func: *const Function, options: Options, out: *FmaFold) Error!void {
     if (!options.contract_fma) return;
+    // Preserve separate FP rounding without suppressing integer IMAD folding.
+    var attrs = func.attributesOf(.func);
+    const separate = while (attrs.next()) |attr| switch (attr) {
+        .custom => |a| if (std.mem.eql(u8, a.namespace, "vulcan") and std.mem.eql(u8, a.key, "no_contract") and a.value == .flag) break true,
+        else => {},
+    } else false;
     const nval = func.valueCount();
     if (nval == 0) return;
 
@@ -2522,6 +2697,14 @@ fn scanFma(allocator: std.mem.Allocator, func: *const Function, options: Options
         in_block.clearRetainingCapacity();
         for (func.blockParams(block)) |p| try in_block.put(allocator, p, {});
         for (func.blockInsts(block)) |inst| {
+            if (separate) {
+                if (func.instResult(inst)) |r| {
+                    if (isFloat(func, r)) {
+                        try in_block.put(allocator, r, {});
+                        continue;
+                    }
+                }
+            }
             try contractOne(allocator, func, uses, &in_block, inst, out);
             try contractMixed(allocator, func, uses, &in_block, inst, out);
             try collectHoist(allocator, func, uses, &in_block, in_loop[bi], inst, &cands);
@@ -4367,6 +4550,63 @@ fn lowerInst(allocator: std.mem.Allocator, func: *const Function, stage: Stage, 
             // stack. Any other alloca is unsupported.
             if (!tex.out_base.contains(result)) return error.Unsupported;
         },
+        .call => |call| {
+            const args = func.valueList(call.args);
+            const result = func.instResult(inst) orelse return error.Unsupported;
+            if (call.is_variadic or call.sret or call.ret_dest != null) return error.Unsupported;
+            const symbol = func.symbolName(call.symbol);
+            inline for (@import("nvfp4.zig").widen_symbols, 0..) |name, lane| {
+                if (std.mem.eql(u8, symbol, name)) {
+                    if (stage != .compute or args.len != 1) return error.Unsupported;
+                    const dst = func.types.type_kind(func.valueType(result));
+                    const src = func.types.type_kind(func.valueType(args[0]));
+                    if (dst != .float or dst.float != .f32 or src != .int or src.int.bits != 32 or src.int.signedness != .unsigned) return error.Unsupported;
+                    try code.append(allocator, encode.widenHalf(gprOf(loc.*, result), gprOf(loc.*, args[0]), lane, .{}));
+                    return;
+                }
+            }
+            if (std.mem.eql(u8, symbol, @import("nvfp4.zig").pack_symbol)) {
+                if (stage != .compute or args.len != 2) return error.Unsupported;
+                const dst = func.types.type_kind(func.valueType(result));
+                if (dst != .int or dst.int.bits != 8 or dst.int.signedness != .unsigned) return error.Unsupported;
+                for (args) |arg| {
+                    const src = func.types.type_kind(func.valueType(arg));
+                    if (src != .float or src.float != .f32) return error.Unsupported;
+                }
+                try code.append(allocator, encode.packNvFp4(@fromBackingInt(gprOf(loc.*, result)), gprOf(loc.*, args[0]), gprOf(loc.*, args[1]), .{}));
+                return;
+            }
+            if (std.mem.eql(u8, symbol, @import("nvfp4.zig").unpack_symbol)) {
+                if (stage != .compute or args.len != 1) return error.Unsupported;
+                const dst = func.types.type_kind(func.valueType(result));
+                const src = func.types.type_kind(func.valueType(args[0]));
+                if (dst != .int or dst.int.bits != 32 or dst.int.signedness != .unsigned or src != .int or src.int.bits != 8 or src.int.signedness != .unsigned) return error.Unsupported;
+                try code.append(allocator, encode.unpackNvFp4(gprOf(loc.*, result), @fromBackingInt(gprOf(loc.*, args[0])), .{}));
+                return;
+            }
+            if (std.mem.eql(u8, symbol, "vulcan.gpu.rcp_approx.f32")) {
+                if (stage != .compute or args.len != 1 or func.valueType(result) != func.valueType(args[0])) return error.Unsupported;
+                const t = func.types.type_kind(func.valueType(result));
+                if (t != .float or t.float != .f32) return error.Unsupported;
+                try code.append(allocator, encode.mufu(gprOf(loc.*, result), gprOf(loc.*, args[0]), .rcp, .{}));
+                return;
+            }
+            if (std.mem.eql(u8, symbol, "vulcan.gpu.shuffle_xor.f32")) {
+                if (args.len != 2 or func.valueType(result) != func.valueType(args[0])) return error.Unsupported;
+                const t = func.types.type_kind(func.valueType(result));
+                if (t != .float or t.float != .f32) return error.Unsupported;
+                const mask = func.opcode(func.definingInst(args[1]) orelse return error.Unsupported);
+                if (mask != .iconst or mask.iconst < 0 or mask.iconst > 31) return error.Unsupported;
+                try code.append(allocator, encode.shflBfly(gprOf(loc.*, result), gprOf(loc.*, args[0]), @intCast(mask.iconst), 31, .{}));
+                return;
+            }
+            if (!std.mem.eql(u8, symbol, "vulcan.gpu.dp4a.s32") or args.len != 3) return error.Unsupported;
+            const ty = func.valueType(result);
+            const kind = func.types.type_kind(ty);
+            if (kind != .int or kind.int.bits != 32) return error.Unsupported;
+            for (args) |arg| if (func.valueType(arg) != ty) return error.Unsupported;
+            try code.append(allocator, encode.idp4a(gprOf(loc.*, result), gprOf(loc.*, args[0]), gprOf(loc.*, args[1]), gprOf(loc.*, args[2]), .{}));
+        },
         .call_indirect => |c| {
             // The only indirect call the NVIDIA backend supports is the
             // host-sampler call the SPIR-V image-sample lowering emits:
@@ -6051,6 +6291,27 @@ test "a multiply in ANOTHER block is not contracted into the add that reads it" 
     try testing.expectError(error.NotFound, onlyOpAt(kernel.code, FFMA_REG));
     _ = try onlyOpAt(kernel.code, FMUL_REG);
     _ = try onlyOpAt(kernel.code, FADD_REG);
+}
+
+test "no_contract keeps separate float rounding and integer IMAD" {
+    const allocator = testing.allocator;
+    for ([_]bool{ true, false }) |float| {
+        var func = Function.init(allocator);
+        defer func.deinit();
+        const ty = try func.types.intern(if (float) .{ .float = .f32 } else .{ .int = .{ .signedness = .signed, .bits = 32 } });
+        _ = try buildTernaryKernel(&func, ty, mulThenAdd);
+        try func.addAttr(.func, .{ .custom = .{ .namespace = "vulcan", .key = "no_contract", .value = .flag } });
+        var kernel = try compileKernel(allocator, &func, nvidia_abi);
+        defer kernel.deinit(allocator);
+        if (float) {
+            _ = try onlyOpAt(kernel.code, FMUL_REG);
+            _ = try onlyOpAt(kernel.code, FADD_REG);
+            try testing.expectEqual(@as(?usize, null), findOp(kernel.code, FFMA_REG));
+        } else {
+            _ = try onlyOpAt(kernel.code, IMAD_REG);
+            try testing.expectEqual(@as(?usize, null), findOp(kernel.code, IADD3_REG));
+        }
+    }
 }
 
 test "contract_fma = false emits the FMUL and FADD pair, and nothing fuses" {
@@ -10098,5 +10359,156 @@ test "graphics: loads through a computed pointer reuse registers instead of walk
         var kernel = try compileShader(allocator, &func, stage, nvidia_abi);
         defer kernel.deinit(allocator);
         try testing.expect(kernel.reg_count <= 64);
+    }
+}
+
+/// Pipeline four fragments ahead of the current OMMA. The B fragment
+/// repeats across all eight columns, so each quad needs only its first
+/// lane's two outputs. The accumulator stays live for the whole row.
+fn emitNvFp4Gemv(allocator: std.mem.Allocator, code: *std.ArrayList(Inst), r: u8, ptrs: [5]u8, tiles: usize, paired: bool) Error!void {
+    const dst, const a, const b, const sa, const sb = ptrs;
+    for (0..4) |j| try code.append(allocator, encode.movImm(r + @as(u8, @intCast(j)), 0, .{}));
+    for (0..tiles + 4) |i| {
+        const base = r + 4 + @as(u8, @intCast(i % 4 * 8));
+        if (i >= 4) {
+            try code.append(allocator, encode.ommaNvFp4(r, base, base + 4, r, base + 6, base + 7, .{}));
+            try code.append(allocator, encode.nop(.{ .stall = 13 }));
+        }
+        if (i < tiles) {
+            try code.append(allocator, encode.ldgAt(base, a, @intCast(i * 576), .b128, .{}));
+            try code.append(allocator, encode.ldgAt(base + 4, b, @intCast(i * 40), .b64, .{}));
+            try code.append(allocator, encode.ldgAt(base + 6, sa, @intCast(i * 576), .b32, .{}));
+            try code.append(allocator, encode.ldgAt(base + 7, sb, @intCast(i * 40), .b32, .{}));
+        }
+    }
+    try code.append(allocator, encode.s2r(r + 4, encode.SR_LANEID, .{}));
+    try code.append(allocator, encode.lop3Imm(r + 4, r + 4, 3, encode.LUT_AND, .{}));
+    try code.append(allocator, encode.isetp(carry_pred, r + 4, encode.RZ, .ne, false, .{}));
+    // Skip both 16-byte STG instructions (eight instruction words) for nonleaders.
+    // A guarded STG alone did not suppress these writes on SM120.
+    try code.append(allocator, encode.bra(8, .{ .pred = carry_pred, .stall = 6 }));
+    try code.append(allocator, encode.stgAt(dst, r, 0, if (paired) .b64 else .b32, .{}));
+    try code.append(allocator, encode.stgAt(dst, r + 2, if (paired) 64 else 32, if (paired) .b64 else .b32, .{}));
+}
+
+test "warp products lower to one aligned instruction with tied accumulators" {
+    inline for (std.enums.values(gpu.warp.Kind)) |kind| {
+        var f = Function.init(testing.allocator);
+        defer f.deinit();
+        const b = try f.appendBlock();
+        try gpu.attrs.setLocalSize(&f, .{ 32, 1, 1 });
+        const u = try f.types.intern(.{ .int = .{ .signedness = .unsigned, .bits = 32 } });
+        const t = if (gpu.warp.depth(kind) == 32) try f.types.intern(.{ .int = .{ .signedness = .signed, .bits = 32 } }) else try f.types.intern(.{ .float = .f32 });
+        const x = try f.appendBlockParam(b, u);
+        const y = try f.appendBlockParam(b, t);
+        const dst = try f.appendBlockParam(b, try f.types.ptrGlobal());
+        const frag = gpu.warp.Fragment{ .a = @splat(x), .b = @splat(x), .c = @splat(y), .scales = if (gpu.warp.depth(kind) == 64) .{ x, x } else null };
+        const res = try gpu.warp.mma(&f, b, kind, frag);
+        for (res) |v| try f.appendStore(b, v, dst);
+        f.setTerminator(b, .{ .ret = ir.function.Ret.none() });
+        var kernel = try compileKernel(testing.allocator, &f, nvidia_abi);
+        defer kernel.deinit(testing.allocator);
+        const op = switch (kind) {
+            .s8, .u8 => encode.IMMA_OPCODE,
+            .half, .bf16 => encode.HMMA_OPCODE,
+            .nvfp4, .mxfp4 => encode.OMMA_OPCODE,
+        };
+        const i = findOp(kernel.code, op) orelse return error.MissingMma;
+        try testing.expectEqual(regAt(kernel.code, i, 16), regAt(kernel.code, i, 64));
+        try testing.expectEqual(0, regAt(kernel.code, i, 16) % 4);
+        try testing.expectEqual(0, regAt(kernel.code, i, 24) % 4);
+        try testing.expectEqual(0, regAt(kernel.code, i, 32) % 2);
+        try testing.expectEqual(15, controlAt(kernel.code, i, 105, 4));
+        try testing.expectEqual(13, controlAt(kernel.code, i + 1, 105, 4));
+        try testing.expect(findOp(kernel.code[(i + 1) * 4 ..], op) == null);
+    }
+}
+test "shared tile loads bracket the grouped read with workgroup barriers" {
+    inline for (.{ 1, 2, 4 }) |n| inline for (.{ false, true }) |transpose| {
+        var f = Function.init(testing.allocator);
+        defer f.deinit();
+        const b = try f.appendBlock();
+        try gpu.attrs.setLocalSize(&f, .{ 32, 1, 1 });
+        const shared = try f.appendBlockParam(b, try f.types.intern(.{ .ptr = .shared }));
+        const values = try gpu.warp.loadTile(&f, b, shared, n, transpose);
+        for (values) |v| try f.appendStore(b, v, shared);
+        f.setTerminator(b, .{ .ret = ir.function.Ret.none() });
+        var kernel = try compileKernel(testing.allocator, &f, nvidia_abi);
+        defer kernel.deinit(testing.allocator);
+        const i = findOp(kernel.code, encode.LDSM_OPCODE) orelse return error.MissingLdsm;
+        try testing.expectEqual(0, regAt(kernel.code, i, 16) % n);
+        try testing.expectEqual(@intFromBool(transpose), (kernel.code[i * 4 + 2] >> 14) & 1);
+        try testing.expectEqual(@ctz(@as(u8, n)), (kernel.code[i * 4 + 2] >> 8) & 3);
+        try testing.expectEqual(1, kernel.launch.barrier_count);
+    };
+}
+
+// Scaled int8 matrix product. Four independent K blocks, each scaled separately.
+fn emitScaledImma4(alloc: std.mem.Allocator, code: *std.ArrayList(Inst), r: u8, p: [8]u8, sm: bool) Error!void {
+    const op = encode.ImmaOperand{ .signed = true };
+    for (0..4) |b| {
+        const j: u8 = @intCast(b);
+        try code.append(alloc, encode.ldgAt(r + j * 4, p[0], @intCast(b * 512), .b128, .{}));
+        try code.append(alloc, if (sm) encode.ldsAt(r + 16 + j * 2, p[1], @intCast(b * 256), .b64, .{}) else encode.ldgAt(r + 16 + j * 2, p[1], @intCast(b * 256), .b64, .{}));
+    }
+    for (0..4) |b| {
+        const j: u8 = @intCast(b);
+        try code.append(alloc, encode.imma(r + 24 + 4 * j, r + 4 * j, r + 16 + 2 * j, encode.RZ, .m16n8k32, op, op, false, .{ .stall = if (j < 3) 4 else 15 }));
+    }
+    try code.append(alloc, encode.nop(.{ .stall = 13 }));
+    for (0..4) |b| {
+        const j: u8 = @intCast(b);
+        try code.append(alloc, encode.ldgAt(r + 40 + 2 * j, p[2], @intCast(b * 64), .b64, .{}));
+        try code.append(alloc, encode.ldgAt(r + 48 + 2 * j, p[3], @intCast(b * 32), .b64, .{}));
+    }
+    for (0..4) |b| {
+        const j: u8 = @intCast(b);
+        for (0..4) |i| {
+            const k: u8 = @intCast(i);
+            try code.append(alloc, encode.i2f(r + 24 + 4 * j + k, r + 24 + 4 * j + k, true, .{}));
+        }
+        for (0..4) |i| {
+            const k: u8 = @intCast(i);
+            try code.append(alloc, encode.fmul(r + 56 + k, r + 40 + 2 * j + k / 2, r + 48 + 2 * j + k % 2, .{}));
+        }
+        for (0..4) |i| {
+            const k: u8 = @intCast(i);
+            try code.append(alloc, encode.fmul(r + 24 + 4 * j + k, r + 24 + 4 * j + k, r + 56 + k, .{}));
+        }
+        for (0..4) |i| {
+            const k: u8 = @intCast(i);
+            try code.append(alloc, encode.fadd(r + 60 + k, if (j == 0) p[4 + i] else r + 60 + k, r + 24 + 4 * j + k, .{}));
+        }
+    }
+}
+
+test "scaled int8 product requires a full warp and four ordered results" {
+    const Case = struct {
+        fn compile(comptime width: u32, comptime parts: usize) !Kernel {
+            var f = Function.init(testing.allocator);
+            defer f.deinit();
+            const b = try f.appendBlock();
+            try gpu.attrs.setLocalSize(&f, .{ width, 1, 1 });
+            const fp = try f.types.intern(.{ .float = .f32 });
+            const ptr = try f.types.ptrGlobal();
+            const input = try f.appendBlockParam(b, ptr);
+            const output = try f.appendBlockParam(b, ptr);
+            const seed = try f.appendBlockParam(b, fp);
+            const args = [_]Value{ input, input, input, input, seed, seed, seed, seed };
+            var results: [parts]Value = undefined;
+            inline for (&results, 0..) |*v, i| v.* = try f.appendCall(b, fp, std.fmt.comptimePrint("vulcan.nvidia.scaled_imma4.{}", .{i}), &args);
+            for (results) |v| try f.appendStore(b, v, output);
+            f.setTerminator(b, .{ .ret = ir.function.Ret.none() });
+            return compileKernel(testing.allocator, &f, nvidia_abi);
+        }
+    };
+    try testing.expectError(error.Unsupported, Case.compile(16, 4));
+    try testing.expectError(error.Unsupported, Case.compile(32, 3));
+    var k = try Case.compile(32, 4);
+    defer k.deinit(testing.allocator);
+    const first = findOp(k.code, encode.IMMA_OPCODE) orelse return error.MissingMma;
+    for (0..4) |i| {
+        try testing.expectEqual(encode.IMMA_OPCODE, k.code[(first + i) * 4] & 0xfff);
+        try testing.expectEqual(if (i == 3) @as(u32, 15) else 4, controlAt(k.code, first + i, 105, 4));
     }
 }

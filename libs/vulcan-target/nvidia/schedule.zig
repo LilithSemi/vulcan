@@ -53,6 +53,7 @@
 //!     instruction in the same block reads again, the policy ptxas follows on sm_120.
 
 const std = @import("std");
+const source_positions = .{ 24, 32, 64, 40, 52 };
 const encode = @import("encode.zig");
 
 const Inst = encode.Inst;
@@ -230,6 +231,8 @@ fn writesDst(opcode: u32) bool {
 /// `disasm.zig` decodes the same instruction set independently and lists the same source
 /// fields per opcode. The two models agree, opcode for opcode.
 fn readsSrc(opcode: u32, form: u32, pos: usize) bool {
+    if (pos == 40 or pos == 52) return opcode == encode.OMMA_OPCODE;
+    if (opcode == encode.OMMA_OPCODE) return true;
     return switch (opcode) {
         // Convergence barriers (BCLEAR/BSSY/BSYNC) and BAR read no GPR at all: their
         // bit-24/16 fields hold a Bar register, and BAR has no operand.
@@ -341,6 +344,10 @@ fn readsSrc(opcode: u32, form: u32, pos: usize) bool {
         // Each of the three is the FIRST register of a RUN that one lane holds. `srcSpan`
         // gives the length of that run, so the wait covers every register of it. A wait on
         // the first register alone let the tensor core read the rest of the fragment STALE.
+        // F2FP uses A and B (A is RZ for unpack). The half widening
+        // form of HADD2 uses only B. Neither reads a register at bit 64.
+        encode.NVFP4_OPCODE => pos == 24 or pos == 32,
+        0x230 => pos == 32,
         encode.HMMA_OPCODE, encode.IMMA_OPCODE => true,
         // LDSM (0x83b) and MOVM (0x23a): the address, or the fragment to transpose, at 24.
         // Nothing else. LDSM holds URZ at bits 32..39 and its 24-bit immediate offset stops
@@ -375,6 +382,7 @@ fn readsAddrPair(opcode: u32) bool {
 /// 64-bit atomic gives back a value in (dst, dst+1), from the WIDER 4-bit atomic type at bits
 /// 73..77. Everything else writes one register.
 fn dstSpan(opcode: u32, inst: Inst) u32 {
+    if (opcode == encode.OMMA_OPCODE) return 4;
     if (isTexResult(opcode)) return @popCount(getField(inst, 72, 4));
     // ALD (0x321) fills `comps` CONSECUTIVE registers, and bits 74..75 hold comps - 1. A
     // one-component fetch is the only shape the isel emits today, so this is not live, but
@@ -476,6 +484,11 @@ fn dstSpan(opcode: u32, inst: Inst) u32 {
 /// STS and shared-atomic addresses, the ALD dynamic offset and vertex index, the LDC
 /// dynamic offset, the SHFL value, the FSWZADD operands, and every ALU source.
 fn srcSpan(opcode: u32, inst: Inst, pos: usize) u32 {
+    if (opcode == encode.OMMA_OPCODE) return switch (pos) {
+        24, 64 => 4,
+        32 => 2,
+        else => 1,
+    };
     // A GLOBAL access addresses memory through an aligned GPR PAIR at bit 24: it reads both
     // `addr` (lo) and `addr+1` (hi). The hi half is not an explicit source field, so without
     // this the load issues with a stale high address dword (a UBO base pointer whose hi LDC
@@ -771,7 +784,7 @@ pub fn scheduleBlocksExit(insts: []Inst, block_starts: []const usize, exit_regs:
         // the first register alone let a producer of `reg + 1` and beyond go unawaited, and
         // the instruction then read those registers STALE.
         var wait: u32 = 0;
-        inline for (.{ 24, 32, 64 }) |pos| {
+        inline for (source_positions) |pos| {
             if (readsSrc(opcode, form, pos)) {
                 const reg = getField(inst.*, pos, 8);
                 if (reg != RZ) {
@@ -965,7 +978,7 @@ pub fn scheduleBlocksExit(insts: []Inst, block_starts: []const usize, exit_regs:
             // Tag EVERY source register, not only the one the scan found overwritten. The
             // one barrier covers the whole operand collection, and a second source
             // overwritten further down must wait on it as well.
-            inline for (.{ 24, 32, 64 }) |pos| {
+            inline for (source_positions) |pos| {
                 if (readsSrc(opcode, form, pos)) {
                     const reg = getField(inst.*, pos, 8);
                     if (reg != RZ) {
@@ -1114,7 +1127,7 @@ fn overwritesSourceLater(
 /// Whether the instruction names ANY GPR source. RZ is a fixed zero, not a register, so a
 /// field holding it does not count.
 fn readsAnyRegister(inst: Inst, opcode: u32, form: u32) bool {
-    inline for (.{ 24, 32, 64 }) |pos| {
+    inline for (source_positions) |pos| {
         if (readsSrc(opcode, form, pos) and getField(inst, pos, 8) != RZ) return true;
     }
     return false;
@@ -1123,7 +1136,7 @@ fn readsAnyRegister(inst: Inst, opcode: u32, form: u32) bool {
 /// Whether the instruction reads `reg`. The same source set the wait computation scans:
 /// `readsSrc` for the three operand fields and `srcSpan` for the run each one names.
 fn readsRegister(inst: Inst, opcode: u32, form: u32, reg: u32) bool {
-    inline for (.{ 24, 32, 64 }) |pos| {
+    inline for (source_positions) |pos| {
         if (readsSrc(opcode, form, pos)) {
             const first = getField(inst, pos, 8);
             if (first != RZ) {
@@ -1156,7 +1169,7 @@ fn barrierHeld(scoreboard_of: *const [256]u8, read_scoreboard_of: *const [256]u8
 /// scoreboard that never returns to the free pool, and a register that is cleared but not
 /// waited on loses the protection of a producer that is still in flight.
 fn clearReadRegs(inst: Inst, opcode: u32, form: u32, scoreboard_of: *[256]u8, wait: u32) void {
-    inline for (.{ 24, 32, 64 }) |pos| {
+    inline for (source_positions) |pos| {
         if (readsSrc(opcode, form, pos)) {
             const reg = getField(inst, pos, 8);
             if (reg != RZ) {
@@ -1260,7 +1273,7 @@ pub fn findHazard(insts: []const Inst, retire_depth: u32) ?Hazard {
         }
 
         // Every source must be ready by now, from either side.
-        inline for (.{ 24, 32, 64 }) |pos| {
+        inline for (source_positions) |pos| {
             if (readsSrc(opcode, form, pos)) {
                 const reg = getField(inst, pos, 8);
                 if (reg != RZ) {
@@ -1326,7 +1339,7 @@ pub fn findHazard(insts: []const Inst, retire_depth: u32) ?Hazard {
         // write to any of them has to wait on it first.
         const read_bar = getField(inst, 113, 3);
         if (read_bar < num_scoreboards) {
-            inline for (.{ 24, 32, 64 }) |pos| {
+            inline for (source_positions) |pos| {
                 if (readsSrc(opcode, form, pos)) {
                     const reg = getField(inst, pos, 8);
                     if (reg != RZ) {
@@ -1493,7 +1506,7 @@ fn consumes(inst: Inst, later_op: u32, want: Consumer) Consumes {
     }
     if (!want.reg_live) return .none;
     const form = getField(inst, 9, 3);
-    inline for (.{ 24, 32, 64 }) |pos| {
+    inline for (source_positions) |pos| {
         if (readsSrc(later_op, form, pos)) {
             const reg = getField(inst, pos, 8);
             if (reg != RZ) {
@@ -1694,8 +1707,15 @@ fn predRead(inst: Inst, pred: u8) bool {
 /// How many low registers EXIT reads, which is the fragment stage's architectural output block
 /// and zero everywhere else. See `assignStalls`.
 fn assignStalls(insts: []Inst, exit_regs: u16) void {
+    // Reserve the OMMA delay for all three warp products on SM120.
+    // The emitter reserves a NOP for the delay beyond the four-bit stall.
     for (insts, 0..) |*inst, idx| {
         const opcode = getField(inst.*, 0, 12);
+        if (opcode == encode.IMMA_OPCODE and independentImma(insts, idx)) continue;
+        if (isMatrix(opcode) or (opcode == 0x918 and idx != 0 and isMatrix(getField(insts[idx - 1], 0, 12)))) {
+            setField(inst, 105, 4, if (isMatrix(opcode)) 15 else 13);
+            continue;
+        }
 
         // Control flow keeps what it has: the model has no latency for a branch, and
         // the isel's choice is already the measured value on silicon for the ops it set
@@ -4156,7 +4176,7 @@ pub fn findEncodingFault(insts: []const Inst, reg_count: u32) ?EncodingFault {
                 }
             }
         }
-        inline for (.{ 24, 32, 64 }) |pos| {
+        inline for (source_positions) |pos| {
             if (readsSrc(opcode, form, pos)) {
                 const reg = getField(inst, pos, 8);
                 if (reg != RZ) {
@@ -4308,7 +4328,7 @@ pub fn countPhantomR0(insts: []const Inst) usize {
     for (insts) |inst| {
         const opcode = getField(inst, 0, 12);
         const form = getField(inst, 9, 3);
-        inline for (.{ 24, 32, 64 }) |pos| {
+        inline for (source_positions) |pos| {
             if (readsSrc(opcode, form, pos) and getField(inst, pos, 8) == 0) n += 1;
         }
     }
@@ -4371,7 +4391,7 @@ test "no fixed-latency constant here is shorter than the reference's" {
         const next_op = getField(next, 0, 12);
         const next_form = getField(next, 9, 3);
         var reads_it = false;
-        inline for (.{ 24, 32, 64 }) |pos| {
+        inline for (source_positions) |pos| {
             if (readsSrc(next_op, next_form, pos) and getField(next, pos, 8) == dst) reads_it = true;
         }
         if (!reads_it) continue;
@@ -4402,7 +4422,7 @@ pub fn findUndefinedRead(insts: []const Inst, written: *const [256]bool) ?Undefi
     for (insts, 0..) |inst, idx| {
         const opcode = getField(inst, 0, 12);
         const form = getField(inst, 9, 3);
-        inline for (.{ 24, 32, 64 }) |pos| {
+        inline for (source_positions) |pos| {
             if (readsSrc(opcode, form, pos)) {
                 const reg = getField(inst, pos, 8);
                 if (reg != RZ) {
@@ -4712,4 +4732,63 @@ test "an abs-shaped chain emits no reuse bit on its FADD" {
     var marked: usize = 0;
     for (insts) |i| marked += @intFromBool(getField(i, 122, 4) != 0);
     try std.testing.expect(marked > 0);
+}
+
+test "NVFP4 OMMA waits for both scale registers and the ends of its input fragments" {
+    for ([_]u8{ 7, 9, 15, 10, 11 }) |src| {
+        var stream = [_]Inst{
+            encode.ldgU32(src, 2, .{}),
+            encode.ommaNvFp4(16, 4, 8, 12, 10, 11, .{}),
+            encode.nop(.{}),
+            encode.stgU32(2, 19, .{}),
+            encode.exit(.{}),
+        };
+        schedule(&stream);
+        const barrier = getField(stream[0], 110, 3);
+        try std.testing.expect(barrier < 6);
+        try std.testing.expect(getField(stream[1], 116, 6) & (@as(u32, 1) << @intCast(barrier)) != 0);
+        try std.testing.expectEqual(15, getField(stream[1], 105, 4));
+        try std.testing.expectEqual(13, getField(stream[2], 105, 4));
+        try std.testing.expect(findEncodingFault(&stream, 20) == null);
+        try std.testing.expect(findEncodingFault(&stream, 19) != null);
+        try std.testing.expect(findHazard(&stream, measured_ldg_group) == null);
+    }
+}
+
+fn isMatrix(op: u32) bool {
+    return op == encode.OMMA_OPCODE or op == encode.IMMA_OPCODE or op == encode.HMMA_OPCODE;
+}
+fn independentImma(insts: []const Inst, index: usize) bool {
+    const current = insts[index];
+    if (getField(current, 105, 4) != 4 or getField(current, 64, 8) != RZ) return false;
+    const base = getField(current, 16, 8);
+    const count = dstSpan(encode.IMMA_OPCODE, current);
+    for (insts[index + 1 ..]) |next| {
+        if (getField(next, 0, 12) != encode.IMMA_OPCODE or getField(next, 64, 8) != RZ) return false;
+        const dst = getField(next, 16, 8);
+        for (0..count) |i| {
+            const reg = base + @as(u32, @intCast(i));
+            if (readsRegister(next, encode.IMMA_OPCODE, getField(next, 9, 3), reg)) return false;
+            if (readsWrittenReg(reg, dst, dstSpan(encode.IMMA_OPCODE, next))) return false;
+        }
+        if (getField(next, 105, 4) != 4) return true;
+    }
+    return false;
+}
+
+test "independent int8 products overlap until the final stall" {
+    const signed = encode.ImmaOperand{ .signed = true };
+    var ops = [_]Inst{
+        encode.imma(24, 0, 16, encode.RZ, .m16n8k32, signed, signed, false, .{ .stall = 4 }),
+        encode.imma(28, 4, 18, encode.RZ, .m16n8k32, signed, signed, false, .{ .stall = 15 }),
+        encode.nop(.{ .stall = 13 }),
+    };
+    assignStalls(&ops, 0);
+    try std.testing.expectEqual(4, getField(ops[0], 105, 4));
+    try std.testing.expectEqual(15, getField(ops[1], 105, 4));
+    try std.testing.expectEqual(13, getField(ops[2], 105, 4));
+    ops[1] = encode.imma(28, 24, 18, encode.RZ, .m16n8k32, signed, signed, false, .{});
+    try std.testing.expect(!independentImma(&ops, 0));
+    ops[1] = encode.imma(24, 4, 18, encode.RZ, .m16n8k32, signed, signed, false, .{});
+    try std.testing.expect(!independentImma(&ops, 0));
 }

@@ -78,9 +78,15 @@ fn noGpu(err: anyerror) bool {
 
 /// Open the GPU, or skip the test when there is none. See `noGpu`.
 fn gpu() !compute.Runner {
-    if (!hasDriver()) return error.SkipZigTest;
+    if (!hasDriver()) {
+        std.debug.print("SKIP NVIDIA hardware test: unsupported host\n", .{});
+        return error.SkipZigTest;
+    }
     return compute.Runner.init() catch |err| {
-        if (noGpu(err)) return error.SkipZigTest;
+        if (noGpu(err)) {
+            std.debug.print("SKIP NVIDIA hardware test: cannot open device ({s})\n", .{@errorName(err)});
+            return error.SkipZigTest;
+        }
         return err;
     };
 }
@@ -2875,4 +2881,313 @@ test "live: a taken branch lands on its then-edge moves" {
     launch.setU32(launch.kernel.launch.params[1].offset, @bitCast(x));
     try launch.run(.{ 1, 1, 1 });
     try testing.expectEqual(3 * x, out_buf.read(i32, 0));
+}
+
+test "live: native NVFP4 pairs preserve all 256 E2M1 encodings" {
+    const Pair = target.nvidia.nvfp4.Pair;
+    var f = Function.init(testing.allocator);
+    defer f.deinit();
+    const ptr = try f.types.ptrGlobal();
+    const word = try f.types.intern(.{ .int = .{ .signedness = .unsigned, .bits = 32 } });
+    const float = try f.types.intern(.{ .float = .f32 });
+    const b = try f.appendBlock();
+    const out = try f.appendBlockParam(b, ptr);
+    const input = try f.appendBlockParam(b, ptr);
+    const gid = try f.appendBlockParam(b, word);
+    try gpu_abi.attrs.setBuiltin(&f, gid, .global_id_x);
+    const src = try ptrAddVal(&f, b, ptr, input, try binImm(&f, b, word, .mul, gid, 12));
+    const dst = try ptrAddVal(&f, b, ptr, out, try binImm(&f, b, word, .mul, gid, 8));
+    const lo = try f.appendInst(b, float, .{ .load = .{ .ptr = src } });
+    const hi = try f.appendInst(b, float, .{ .load = .{ .ptr = try ptrAdd(&f, b, ptr, src, 4) } });
+    const pair = try Pair.load(&f, b, try ptrAdd(&f, b, ptr, src, 8));
+    const encoded = try Pair.pack(&f, b, lo, hi);
+    try encoded.store(&f, b, dst);
+    try f.appendStore(b, try pair.unpack(&f, b), try ptrAdd(&f, b, ptr, dst, 4));
+    f.setTerminator(b, .{ .ret = ir.function.Ret.none() });
+    var h = try Harness.open();
+    defer h.deinit();
+    var launch = try h.compile(&f, runner_abi);
+    defer launch.deinit();
+    var in = try h.alloc(256 * 12);
+    var result = try h.alloc(256 * 8);
+    @memset(result.bytes, 0xab);
+    for (0..256) |i| {
+        const bits: u8 = @intCast(i);
+        std.mem.writeInt(u32, in.bytes[i * 12 ..][0..4], @bitCast(ir.nvfp4.decodeE2M1(bits & 15)), .little);
+        std.mem.writeInt(u32, in.bytes[i * 12 + 4 ..][0..4], @bitCast(ir.nvfp4.decodeE2M1(bits >> 4)), .little);
+        in.bytes[i * 12 + 8] = bits;
+    }
+    launch.setPtr(launch.kernel.launch.params[0].offset, result.va);
+    launch.setPtr(launch.kernel.launch.params[1].offset, in.va);
+    try launch.run(.{ 256, 1, 1 });
+    for (0..256) |i| {
+        const bits: u8 = @intCast(i);
+        try testing.expectEqual(bits, result.read(u8, i * 8));
+        try testing.expectEqual(@as(u8, 0xab), result.read(u8, i * 8 + 1));
+        const expected: [2]f16 = .{ @floatCast(ir.nvfp4.decodeE2M1(bits & 15)), @floatCast(ir.nvfp4.decodeE2M1(bits >> 4)) };
+        try testing.expectEqual(@as(u32, @bitCast(expected)), result.read(u32, i * 2 + 1));
+    }
+}
+
+test "live: native NVFP4 scaled pairs match the scalar reference" {
+    const nv = target.nvidia.nvfp4;
+    var h = try Harness.open();
+    defer h.deinit();
+    var in = try h.alloc(256 * 16);
+    var result = try h.alloc(256 * 12);
+    const ops = [_]ir.nvfp4.ScaleApplication{ .multiply, .divide };
+    for (ops) |block_op| for (ops) |global_op| {
+        var f = Function.init(testing.allocator);
+        defer f.deinit();
+        const ptr = try f.types.ptrGlobal();
+        const byte = try f.types.intern(.{ .int = .{ .signedness = .unsigned, .bits = 8 } });
+        const word = try f.types.intern(.{ .int = .{ .signedness = .unsigned, .bits = 32 } });
+        const float = try f.types.intern(.{ .float = .f32 });
+        const b = try f.appendBlock();
+        const out = try f.appendBlockParam(b, ptr);
+        const input = try f.appendBlockParam(b, ptr);
+        const gid = try f.appendBlockParam(b, word);
+        try gpu_abi.attrs.setBuiltin(&f, gid, .global_id_x);
+        const src = try ptrAddVal(&f, b, ptr, input, try binImm(&f, b, word, .mul, gid, 16));
+        const dst = try ptrAddVal(&f, b, ptr, out, try binImm(&f, b, word, .mul, gid, 12));
+        const pair = try nv.Pair.load(&f, b, src);
+        const scale = try f.appendInst(b, byte, .{ .load = .{ .ptr = try ptrAdd(&f, b, ptr, src, 1) } });
+        const global = try f.appendInst(b, float, .{ .load = .{ .ptr = try ptrAdd(&f, b, ptr, src, 4) } });
+        const ctx = try nv.Scale.init(&f, b, scale, global, block_op, global_op);
+        const values = try ctx.dequantize(&f, b, pair);
+        var inputs: [2]Value = undefined;
+        for (0..2) |i| {
+            const off: i64 = @intCast(4 * i);
+            try f.appendStore(b, values[i], try ptrAdd(&f, b, ptr, dst, off));
+            inputs[i] = try f.appendInst(b, float, .{ .load = .{ .ptr = try ptrAdd(&f, b, ptr, src, 8 + off) } });
+        }
+        const packed_pair = try ctx.quantize(&f, b, inputs);
+        try packed_pair.store(&f, b, try ptrAdd(&f, b, ptr, dst, 8));
+        f.setTerminator(b, .{ .ret = ir.function.Ret.none() });
+        var launch = try h.compile(&f, runner_abi);
+        defer launch.deinit();
+        var expected: [256][2]u32 = undefined;
+        var encoded: [256]u8 = @splat(0);
+        for (0..256) |i| {
+            const bits: u8 = @intCast(i);
+            const block: u8 = if (i < 64) 0x38 else @intCast(1 + i % 126);
+            const factor: f32 = if (i < 64) 1 else 1.375;
+            const row = in.bytes[i * 16 ..][0..16];
+            row[0] = bits;
+            row[1] = block;
+            std.mem.writeInt(u32, row[4..8], @bitCast(factor), .little);
+            for (0..2) |j| {
+                const shift: u3 = @intCast(j * 4);
+                const x = (@as(f32, @floatFromInt(i % 64)) - 32) * 0.25 * (if (j == 0) @as(f32, 1) else -1);
+                std.mem.writeInt(u32, row[8 + j * 4 ..][0..4], @bitCast(x), .little);
+                expected[i][j] = @bitCast(ir.nvfp4.dequantize((bits >> shift) & 15, block, factor, block_op, global_op));
+                encoded[i] |= ir.nvfp4.quantize(x, block, factor, block_op, global_op) << shift;
+            }
+        }
+        launch.setPtr(launch.kernel.launch.params[0].offset, result.va);
+        launch.setPtr(launch.kernel.launch.params[1].offset, in.va);
+        try launch.run(.{ 256, 1, 1 });
+        for (0..256) |i| {
+            for (0..2) |j| try testing.expectEqual(expected[i][j], result.read(u32, i * 3 + j));
+            try testing.expectEqual(encoded[i], result.read(u8, i * 12 + 8));
+        }
+    };
+}
+
+test "live: NVFP4 OMMA one warp multiplies scaled 16x64 and 64x8 fragments" {
+    var f = Function.init(testing.allocator);
+    defer f.deinit();
+    const ptr = try f.types.ptrGlobal();
+    const word = try f.types.intern(.{ .int = .{ .signedness = .unsigned, .bits = 32 } });
+    const b = try f.appendBlock();
+    const base = try f.appendBlockParam(b, ptr);
+    const lane = try f.appendBlockParam(b, word);
+    try gpu_abi.attrs.setBuiltin(&f, lane, .lane_id);
+    try gpu_abi.attrs.setLocalSize(&f, .{ 32, 1, 1 });
+    const row = try ptrAddVal(&f, b, ptr, base, try binImm(&f, b, word, .mul, lane, 64));
+    const mma = target.nvidia.nvfp4.Mma{
+        .dst = try ptrAdd(&f, b, ptr, row, 48),
+        .a = row,
+        .b = try ptrAdd(&f, b, ptr, row, 16),
+        .acc = try ptrAdd(&f, b, ptr, row, 32),
+        .scale_a = try f.appendInst(b, word, .{ .load = .{ .ptr = try ptrAdd(&f, b, ptr, row, 24) } }),
+        .scale_b = try f.appendInst(b, word, .{ .load = .{ .ptr = try ptrAdd(&f, b, ptr, row, 28) } }),
+    };
+    try mma.emit(&f, b);
+    f.setTerminator(b, .{ .ret = ir.function.Ret.none() });
+    var h = try Harness.open();
+    defer h.deinit();
+    var launch = try h.compile(&f, runner_abi);
+    defer launch.deinit();
+    const listing = try target.nvidia.disasm.format(testing.allocator, launch.kernel.code);
+    defer testing.allocator.free(listing);
+    try testing.expect(std.mem.indexOf(u8, listing, "OMMA.SF.16864") != null);
+    var data = try h.alloc(32 * 64);
+    launch.setPtr(launch.kernel.launch.params[0].offset, data.va);
+    var a: [16][64]f32 = undefined;
+    var rhs: [8][64]f32 = undefined;
+    var rng = std.Random.DefaultPrng.init(54177);
+    for (0..32) |i| {
+        const record = data.bytes[i * 64 ..][0..64];
+        rng.random().bytes(record[0..24]);
+        for (record[24..32]) |*s| s.* = rng.random().intRangeAtMost(u8, 0x30, 0x40);
+        for (0..4) |j| std.mem.writeInt(u32, record[32 + j * 4 ..][0..4], @bitCast(@as(f32, @floatFromInt(i * 4 + j))), .little);
+    }
+    // The first two lanes of each quad supply the scales for A's two
+    // row groups. The first lane supplies the scales for B's column.
+    for (0..32) |i| {
+        const record = data.bytes[i * 64 ..][0..64];
+        const quad = i / 4;
+        for (0..6) |reg| for (0..8) |k| {
+            const is_a = reg < 4;
+            const row_index = quad + if (is_a) (reg % 2) * 8 else 0;
+            const col = (i % 4) * 8 + k + 32 * (if (is_a) reg / 2 else reg - 4);
+            const nibble = (record[reg * 4 + k / 2] >> @intCast(k % 2 * 4)) & 15;
+            const scale_at = quad * 4 * 64 + (if (is_a) (reg % 2) * 64 + 24 else 28) + col / 16;
+            const value = ir.nvfp4.dequantize(nibble, data.bytes[scale_at], 1, .multiply, .multiply);
+            if (is_a) a[row_index][col] = value else rhs[row_index][col] = value;
+        };
+    }
+    try launch.run(.{ 1, 1, 1 });
+    for (0..32) |i| for (0..4) |j| {
+        var expected: f32 = @floatFromInt(i * 4 + j);
+        for (a[i / 4 + (j / 2) * 8], rhs[(i % 4) * 2 + j % 2]) |x, y| expected += x * y;
+        try testing.expectEqual(expected, @as(f32, @bitCast(data.read(u32, i * 16 + 12 + j))));
+    };
+}
+
+test "live: NVFP4 GEMV stores only from quad leaders" {
+    var f = Function.init(testing.allocator);
+    defer f.deinit();
+    const ptr = try f.types.ptrGlobal();
+    const word = try f.types.intern(.{ .int = .{ .signedness = .unsigned, .bits = 32 } });
+    const b = try f.appendBlock();
+    const base = try f.appendBlockParam(b, ptr);
+    const lane = try f.appendBlockParam(b, word);
+    try gpu_abi.attrs.setBuiltin(&f, lane, .lane_id);
+    try gpu_abi.attrs.setLocalSize(&f, .{ 32, 1, 1 });
+    // Give each lane a private sentinel instead of aliasing the other
+    // three lanes in its quad. Every payload and scale represents one.
+    const out = try ptrAdd(&f, b, ptr, base, 640);
+    const gemv = target.nvidia.nvfp4.Gemv{
+        .dst = try ptrAddVal(&f, b, ptr, out, try binImm(&f, b, word, .mul, lane, 64)),
+        .a = try ptrAddVal(&f, b, ptr, base, try binImm(&f, b, word, .mul, lane, 16)),
+        .b = try ptrAdd(&f, b, ptr, base, 576),
+        .scale_a = try ptrAdd(&f, b, ptr, base, 512),
+        .scale_b = try ptrAdd(&f, b, ptr, base, 608),
+        .tiles = 1,
+    };
+    try gemv.emit(&f, b);
+    f.setTerminator(b, .{ .ret = ir.function.Ret.none() });
+    var h = try Harness.open();
+    defer h.deinit();
+    var launch = try h.compile(&f, runner_abi);
+    defer launch.deinit();
+    var data = try h.alloc(640 + 32 * 64);
+    launch.setPtr(launch.kernel.launch.params[0].offset, data.va);
+    @memset(data.bytes[0..512], 0x22);
+    @memset(data.bytes[512..576], 0x38);
+    @memset(data.bytes[576..608], 0x22);
+    @memset(data.bytes[608..612], 0x38);
+    @memset(data.bytes[640..], 0xa5);
+    try launch.run(.{ 1, 1, 1 });
+    for (0..32) |i| for (0..16) |j| {
+        const written = i % 4 == 0 and (j == 0 or j == 8);
+        const expected: u32 = if (written) @bitCast(@as(f32, 64)) else 0xa5a5a5a5;
+        try testing.expectEqual(expected, data.read(u32, 160 + i * 16 + j));
+    };
+}
+
+test "live: warp matrix groups agree with the CPU model on every lane" {
+    var h = try Harness.open();
+    defer h.deinit();
+    inline for (std.enums.values(gpu_abi.warp.Kind)) |kind| {
+        var f = Function.init(testing.allocator);
+        defer f.deinit();
+        const ptr = try f.types.ptrGlobal();
+        const u = try f.types.intern(.{ .int = .{ .signedness = .unsigned, .bits = 32 } });
+        const ct = if (gpu_abi.warp.depth(kind) == 32) try f.types.intern(.{ .int = .{ .signedness = .signed, .bits = 32 } }) else try f.types.intern(.{ .float = .f32 });
+        const b = try f.appendBlock();
+        const base = try f.appendBlockParam(b, ptr);
+        const lane = try f.appendBlockParam(b, u);
+        try gpu_abi.attrs.setBuiltin(&f, lane, .lane_id);
+        try gpu_abi.attrs.setLocalSize(&f, .{ 32, 1, 1 });
+        const row = try ptrAddVal(&f, b, ptr, base, try binImm(&f, b, u, .mul, lane, 64));
+        var words: [12]Value = undefined;
+        for (&words, 0..) |*v, i| v.* = try f.appendInst(b, if (i >= 6 and i < 10) ct else u, .{ .load = .{ .ptr = try ptrAdd(&f, b, ptr, row, @intCast(i * 4)) } });
+        const out = try gpu_abi.warp.mma(&f, b, kind, .{ .a = words[0..4].*, .b = words[4..6].*, .c = words[6..10].*, .scales = if (gpu_abi.warp.depth(kind) == 64) words[10..12].* else null });
+        for (out, 0..) |v, i| try f.appendStore(b, v, try ptrAdd(&f, b, ptr, row, @intCast(48 + i * 4)));
+        f.setTerminator(b, .{ .ret = ir.function.Ret.none() });
+        var launch = try h.compile(&f, runner_abi);
+        defer launch.deinit();
+        var data = try h.alloc(32 * 64);
+        defer h.free(data);
+        launch.setPtr(launch.kernel.launch.params[0].offset, data.va);
+        var lanes: [32]gpu_abi.warp.Lane = undefined;
+        var rng = std.Random.DefaultPrng.init(207);
+        for (&lanes, 0..) |*l, i| {
+            const one: u32 = switch (kind) {
+                .half => 0x3c003c00,
+                .bf16 => 0x3f803f80,
+                else => 0x22222222,
+            };
+            const scale: u32 = if (kind == .nvfp4) 0x38383838 else 0x7f7f;
+            l.* = .{ .a = @splat(one), .b = @splat(one), .c = @splat(0x3f800000), .sa = scale, .sb = scale };
+            if (gpu_abi.warp.depth(kind) == 32) {
+                rng.random().bytes(std.mem.asBytes(&l.a));
+                rng.random().bytes(std.mem.asBytes(&l.b));
+            } else {
+                l.a[i % 4] = 0;
+                l.b[i % 2] = if (i % 3 == 0) 0 else one;
+            }
+            const values = l.a ++ l.b ++ l.c ++ [2]u32{ l.sa, l.sb };
+            @memcpy(data.bytes[i * 64 ..][0..48], std.mem.asBytes(&values));
+        }
+        var expected: [32][4]u32 = undefined;
+        gpu_abi.warp.evaluate(kind, &lanes, &expected);
+        try launch.run(.{ 1, 1, 1 });
+        for (expected, 0..) |r, i| for (r, 0..) |v, j| try testing.expectEqual(v, data.read(u32, i * 16 + 12 + j));
+    }
+}
+
+test "live: shared tile loads agree with the warp model" {
+    var h = try Harness.open();
+    defer h.deinit();
+    inline for (.{ false, true }) |trans| {
+        var f = Function.init(testing.allocator);
+        defer f.deinit();
+        const b = try f.appendBlock();
+        const ptr = try f.types.ptrGlobal();
+        const u = try f.types.intern(.{ .int = .{ .signedness = .unsigned, .bits = 32 } });
+        const shared = try f.types.intern(.{ .ptr = .shared });
+        const tile = try f.types.intern(.{ .array = .{ .len = 128, .elem = u } });
+        const base = try f.appendBlockParam(b, ptr);
+        const lane = try f.appendBlockParam(b, u);
+        try gpu_abi.attrs.setBuiltin(&f, lane, .lane_id);
+        try gpu_abi.attrs.setLocalSize(&f, .{ 32, 1, 1 });
+        const offset = try binImm(&f, b, u, .mul, lane, 16);
+        const row = try ptrAddVal(&f, b, ptr, base, offset);
+        const buf = try f.appendInst(b, shared, .{ .alloca = .{ .elem = tile } });
+        const addr = try ptrAddVal(&f, b, shared, buf, offset);
+        for (0..4) |i| {
+            const v = try f.appendInst(b, u, .{ .load = .{ .ptr = try ptrAdd(&f, b, ptr, row, @intCast(i * 4)) } });
+            try f.appendStore(b, v, try ptrAdd(&f, b, shared, addr, @intCast(i * 4)));
+        }
+        const values = try gpu_abi.warp.loadTile(&f, b, addr, 4, trans);
+        for (values, 0..) |v, i| try f.appendStore(b, v, try ptrAdd(&f, b, ptr, row, @intCast(i * 4)));
+        f.setTerminator(b, .{ .ret = ir.function.Ret.none() });
+        var launch = try h.compile(&f, runner_abi);
+        defer launch.deinit();
+        var data = try h.alloc(512);
+        defer h.free(data);
+        launch.setPtr(launch.kernel.launch.params[0].offset, data.va);
+        var rows: [32][8]u16 = undefined;
+        for (&rows, 0..) |*r, i| for (r, 0..) |*v, j| {
+            v.* = @intCast(i * 8 + j);
+        };
+        @memcpy(data.bytes[0..512], std.mem.asBytes(&rows));
+        try launch.run(.{ 1, 1, 1 });
+        const expected = gpu_abi.warp.evaluateTile(&rows, 4, trans);
+        try testing.expectEqualSlices(u8, std.mem.asBytes(&expected), data.bytes[0..512]);
+    }
 }

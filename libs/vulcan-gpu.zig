@@ -18,6 +18,7 @@ pub const kernel = @import("vulcan-gpu/kernel.zig");
 pub const abi = @import("vulcan-gpu/abi.zig");
 pub const offload = @import("vulcan-gpu/offload.zig");
 pub const tensor = @import("vulcan-gpu/tensor.zig");
+pub const warp = @import("vulcan-gpu/warp.zig");
 pub const peer = @import("vulcan-gpu/peer.zig");
 
 /// A value the hardware provides rather than the parameter block. See `builtin.Builtin`.

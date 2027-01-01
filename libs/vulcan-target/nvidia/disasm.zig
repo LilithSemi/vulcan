@@ -77,6 +77,7 @@ pub const Inst = struct {
     /// positions stable for diffing). Up to four (srcA@24, srcB@32, srcC@64, + a
     /// derived address-pair high half).
     srcs: [4]u8 = .{ RZ, RZ, RZ, RZ },
+    scale_srcs: [2]u8 = .{ RZ, RZ },
     src_ureg: u8 = URZ,
     /// An immediate / offset operand the instruction carries (MOV.imm value, LDC
     /// CB offset, ALD/AST attribute byte address). `has_imm` gates printing.
@@ -118,6 +119,57 @@ pub fn decodeOne(w: encode.Inst) Inst {
     // base the encoder emits).
     const base9: u9 = @intCast(op & 0x1ff);
     switch (op) {
+        encode.LDSM_OPCODE => {
+            const index = getBits(w, 72, 2);
+            if (index < 3 and getBits(w, 78, 2) < 2) {
+                const names = [2][3][]const u8{ .{ "LDSM.16.M88.1", "LDSM.16.M88.2", "LDSM.16.M88.4" }, .{ "LDSM.16.MT88.1", "LDSM.16.MT88.2", "LDSM.16.MT88.4" } };
+                d.mnemonic = names[getBits(w, 78, 1)][index];
+                d.dst = dst;
+                d.srcs[0] = srcA;
+            }
+        },
+        encode.HMMA_OPCODE => {
+            if (w[2] & 0xffffff00 == 0x41800 or w[2] & 0xffffff00 == 0x1800) {
+                d.mnemonic = if (w[2] & 0x40000 != 0) "HMMA.16816.F32.BF16" else "HMMA.16816.F32";
+                d.dst = dst;
+                d.srcs = .{ srcA, srcB, srcC, RZ };
+            }
+        },
+        encode.IMMA_OPCODE => {
+            if (w[2] & 0xffffff00 == 0x00405c00 or w[2] & 0xffffff00 == 0x00400c00) {
+                d.mnemonic = if (w[2] & 0x1000 != 0) "IMMA.16832.S8.S8" else "IMMA.16832.U8.U8";
+                d.dst = dst;
+                d.srcs = .{ srcA, srcB, srcC, RZ };
+            }
+        },
+        encode.OMMA_OPCODE => {
+            if ((w[2] & 0xffff_ff00 == 0x0004_3e00 or w[2] & 0xffff_ff00 == 0x0008_3e00) and w[1] & 0xf00f_0000 == 0x7000_0000) {
+                d.mnemonic = if (w[2] & 0x80000 != 0) "OMMA.SF.16864.F32.E2M1.E2M1.E8" else "OMMA.SF.16864.F32.E2M1.E2M1.UE4M3.4X";
+                d.dst = dst;
+                d.srcs = .{ srcA, srcB, srcC, RZ };
+                d.scale_srcs = .{ @intCast(getBits(w, 40, 8)), @intCast(getBits(w, 52, 8)) };
+            }
+        },
+        0x230 => {
+            if (w[2] == 0x4100 and srcA == RZ and getBits(w, 61, 1) == 1) {
+                d.mnemonic = if (getBits(w, 60, 1) == 0) "HADD2.F32.H0_H0" else "HADD2.F32.H1_H1";
+                d.dst = dst;
+                d.srcs[0] = srcB;
+            }
+        },
+        encode.NVFP4_OPCODE => switch (w[2]) {
+            0x0420_70ff => {
+                d.mnemonic = "F2FP.SATFINITE.E2M1.F32.PACK_AB_MERGE_C";
+                d.dst = dst;
+                d.srcs = .{ srcA, srcB, srcC, RZ };
+            },
+            0x0204_02ff => {
+                d.mnemonic = "F2FP.F16.E2M1.UNPACK_B";
+                d.dst = dst;
+                d.srcs[0] = srcB;
+            },
+            else => {},
+        },
         0xb82 => { // LDC
             d.mnemonic = "LDC";
             d.dst = dst;
@@ -292,6 +344,11 @@ pub fn decodeOne(w: encode.Inst) Inst {
                     d.srcs = .{ srcA, aluB, srcC, RZ };
                     if (form == 6) d.src_ureg = srcB;
                 },
+                0x026 => {
+                    d.mnemonic = "IDP.4A";
+                    d.dst = dst;
+                    d.srcs = .{ srcA, aluB, srcC, RZ };
+                },
                 0x106 => {
                     d.mnemonic = "I2F";
                     d.dst = dst;
@@ -407,7 +464,7 @@ pub fn format(allocator: std.mem.Allocator, code: []const u32) ![]u8 {
         // Sources.
         var first = true;
         if (!d_print_skip_dst) {
-            for (it.srcs) |s| {
+            for (it.srcs ++ it.scale_srcs) |s| {
                 if (s == RZ) continue;
                 try out.print(allocator, "{s}{s}", .{ if (first) " <- " else ", ", regName(&ba, s) });
                 first = false;
@@ -677,4 +734,39 @@ test "the operand-reuse bits survive an encode/decode round trip" {
     try std.testing.expectEqual(@as(u4, 3), both.sched.stall);
     try std.testing.expectEqual(@as(u6, 0x21), both.sched.wait_mask);
     try std.testing.expectEqual(@as(u4, 0b1000), both.sched.reuse_mask);
+}
+
+test "native NVFP4 SM120 conversion words and register order" {
+    const pack = encode.packNvFp4(@fromBackingInt(5), 5, 0, .{});
+    const unpack = encode.unpackNvFp4(7, @fromBackingInt(4), .{});
+    const high = encode.widenHalf(4, 0, 1, .{});
+    try std.testing.expectEqualSlices(u32, &.{ 0x0005723e, 5, 0x042070ff }, pack[0..3]);
+    try std.testing.expectEqualSlices(u32, &.{ 0xff07723e, 4, 0x020402ff }, unpack[0..3]);
+    try std.testing.expectEqualSlices(u32, &.{ 0xff047230, 0x30000000, 0x4100 }, high[0..3]);
+    const p = decodeOne(pack);
+    try std.testing.expectEqualStrings("F2FP.SATFINITE.E2M1.F32.PACK_AB_MERGE_C", p.mnemonic);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 5, RZ, RZ }, &p.srcs);
+    const u = decodeOne(unpack);
+    try std.testing.expectEqualStrings("F2FP.F16.E2M1.UNPACK_B", u.mnemonic);
+    try std.testing.expectEqualSlices(u8, &.{ 4, RZ, RZ, RZ }, &u.srcs);
+    try std.testing.expectEqualStrings("HADD2.F32.H1_H1", decodeOne(high).mnemonic);
+}
+
+test "NVFP4 OMMA SM120 register fields include both scale words" {
+    const inst = encode.ommaNvFp4(12, 4, 8, 12, 10, 11, .{});
+    try std.testing.expectEqualSlices(u32, &.{ 0x040c747f, 0x70b00a08, 0x00043e0c }, inst[0..3]);
+    const d = decodeOne(inst);
+    try std.testing.expectEqualStrings("OMMA.SF.16864.F32.E2M1.E2M1.UE4M3.4X", d.mnemonic);
+    try std.testing.expectEqualSlices(u8, &.{ 4, 8, 12, RZ }, &d.srcs);
+    try std.testing.expectEqualSlices(u8, &.{ 10, 11 }, &d.scale_srcs);
+}
+
+test "SM120 warp products decode all operand groups" {
+    const kinds = [_][]const u8{ "IMMA.16832.S8.S8", "IMMA.16832.U8.U8", "HMMA.16816.F32", "HMMA.16816.F32.BF16", "OMMA.SF.16864.F32.E2M1.E2M1.UE4M3.4X", "OMMA.SF.16864.F32.E2M1.E2M1.E8" };
+    for (kinds, [_]u32{ 0x405c0c, 0x400c0c, 0x180c, 0x4180c, 0x43e0c, 0x83e0c }, 0..) |name, mode, i| {
+        const d = decodeOne(.{ ([_]u32{ 0x04047237, 0x04047237, 0x0404723c, 0x0404723c, 0x0404747f, 0x0404747f })[i], if (i >= 4) 0x70b00a08 else 8, mode, 0x004fde00 });
+        try std.testing.expectEqualStrings(name, d.mnemonic);
+        try std.testing.expectEqual(4, d.dst);
+        try std.testing.expectEqualSlices(u8, &.{ 4, 8, 12 }, d.srcs[0..3]);
+    }
 }

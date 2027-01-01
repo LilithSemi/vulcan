@@ -219,6 +219,58 @@ pub fn imad(dst: u8, a: u8, b: u8, c_in: u8, c: Control) Inst {
     return w;
 }
 
+/// Blackwell F2FP register form. One NVFP4 payload byte holds two E2M1
+/// elements. The E4M3 block scale and FP32 tensor scale are separate operands
+/// of the surrounding computation.
+pub const NVFP4_OPCODE = 0x23e;
+pub const OMMA_OPCODE = 0x47f;
+
+/// SM120 row/column m16n8k64 NVFP4 with four UE4M3 scales per row
+/// or column. D, A and C name groups of four registers, B names two.
+pub fn ommaNvFp4(dst: u8, a: u8, b: u8, acc: u8, sa: u8, sb: u8, c: Control) Inst {
+    std.debug.assert(dst % 4 == 0 and a % 4 == 0 and b % 2 == 0 and acc % 4 == 0);
+    var w = base(c);
+    setBits(&w, 0, 12, OMMA_OPCODE);
+    setBits(&w, 16, 8, dst);
+    setBits(&w, 24, 8, a);
+    setBits(&w, 32, 8, b);
+    setBits(&w, 40, 8, sa);
+    setBits(&w, 52, 8, sb);
+    setBits(&w, 60, 4, 7);
+    w[2] = 0x0004_3e00 | @as(u32, acc);
+    return w;
+}
+pub const NvFp4Pair = enum(u8) { _ };
+
+/// Exact half to float widening. Adding negative zero preserves both zeros.
+pub fn widenHalf(dst: u8, pair: u8, lane: u1, c: Control) Inst {
+    var w = alu(0x030, dst, RZ, pair, 0, c);
+    setBits(&w, 60, 2, 2 + @as(u2, lane));
+    w[2] = 0x4100;
+    return w;
+}
+
+pub fn packNvFp4(dst: NvFp4Pair, lo: u8, hi: u8, c: Control) Inst {
+    // PACK_AB places B in the low nibble, A in the high nibble. Merge
+    // with RZ to clear the unused upper bytes.
+    var w = alu(0x03e, @backingInt(dst), hi, lo, RZ, c);
+    w[2] |= 0x0420_7000;
+    return w;
+}
+
+pub fn unpackNvFp4(dst: u8, src: NvFp4Pair, c: Control) Inst {
+    var w = alu(0x03e, dst, RZ, @backingInt(src), RZ, c);
+    w[2] |= 0x0204_0200;
+    return w;
+}
+
+/// Four signed byte products accumulated into one 32-bit register.
+pub fn idp4a(dst: u8, a: u8, b: u8, acc: u8, c: Control) Inst {
+    var w = alu(0x026, dst, a, b, acc, c);
+    setBits(&w, 73, 2, 3);
+    return w;
+}
+
 /// `IMAD dst, a, ub, c_in` with a uniform-register multiplier.
 pub fn imadUreg(dst: u8, a: u8, ub: u8, c_in: u8, c: Control) Inst {
     var w = aluUregB(0x024, dst, a, ub, c_in, c);
@@ -1596,11 +1648,15 @@ pub const SHFL_QUAD_C: u16 = 0x1c03;
 /// `src`'s producer (the IPA that interpolated the varying) exactly like
 /// any srcA read.
 pub fn shflBflyQuad(dst: u8, src: u8, lane_xor: u5, c: Control) Inst {
+    return shflBfly(dst, src, lane_xor, SHFL_QUAD_C, c);
+}
+
+pub fn shflBfly(dst: u8, src: u8, lane_xor: u5, clamp: u13, c: Control) Inst {
     var w = base(c);
     setBits(&w, 0, 12, 0xf89); // SHFL, lane imm + c imm form
     setBits(&w, 16, 8, dst);
     setBits(&w, 24, 8, src);
-    setBits(&w, 40, 13, SHFL_QUAD_C); // imm_c (segment/clamp)
+    setBits(&w, 40, 13, clamp); // imm_c (segment/clamp)
     setBits(&w, 53, 5, lane_xor); // imm_lane (XOR mask)
     setBits(&w, 58, 2, 3); // op = BFLY
     setBits(&w, 81, 3, PT); // in_bounds pred dst = none (PT)
@@ -1896,6 +1952,13 @@ pub const HmmaSize = enum(u2) { m16n8k8 = 0, m16n8k16 = 1, m16n8k4 = 2 };
 /// this and asserts the type is one of these two.
 pub const HmmaDstType = enum(u1) { f16 = 0, f32 = 1 };
 
+/// SM120 BF16 inputs select source type 1 with an FP32 accumulator.
+pub fn hmmaBf16(dst: u8, a: u8, b: u8, acc: u8, c: Control) Inst {
+    var w = hmma(dst, a, b, acc, .m16n8k16, .f32, c);
+    setBits(&w, 82, 2, 1);
+    return w;
+}
+
 /// `HMMA dst, a, b, c`: the fp16 matrix multiply-accumulate `dst = a * b + c`,
 /// run by all 32 lanes of the warp together.
 ///
@@ -1930,7 +1993,7 @@ pub fn hmma(dst: u8, a: u8, b: u8, c_in: u8, size: HmmaSize, dst_type: HmmaDstTy
     setBits(&w, 75, 1, tile & 1); // tile selector, low bit
     setBits(&w, 78, 1, tile >> 1); // tile selector, high bit
     setBits(&w, 76, 1, @backingInt(dst_type));
-    setBits(&w, 82, 2, 0); // source type F16, the only confirmed value
+    setBits(&w, 82, 2, 0); // source type F16
     return w;
 }
 
@@ -3008,4 +3071,39 @@ pub fn nop(c: Control) Inst {
     var w = base(c);
     setBits(&w, 0, 12, 0x918);
     return w;
+}
+
+test "signed IDP.4A and full warp butterfly operands" {
+    const dot = idp4a(5, 0, 5, 4, .{});
+    try std.testing.expectEqual(@as(u32, 0x00057226), dot[0]);
+    try std.testing.expectEqual(@as(u32, 5), dot[1]);
+    try std.testing.expectEqual(@as(u32, 0x604), dot[2]);
+    const shuffle = shflBfly(5, 4, 16, 31, .{});
+    try std.testing.expectEqual(@as(u32, 31), (shuffle[1] >> 8) & 0x1fff);
+    try std.testing.expectEqual(@as(u32, 16), (shuffle[1] >> 21) & 31);
+}
+
+/// E2M1 with two UE8M0 scales per row or column. Both selectors are zero.
+pub fn ommaMxFp4(dst: u8, a: u8, b: u8, acc: u8, sa: u8, sb: u8, c: Control) Inst {
+    var w = ommaNvFp4(dst, a, b, acc, sa, sb, c);
+    setBits(&w, 82, 2, 2);
+    return w;
+}
+
+test "SM120 warp product words match offline assembler fixtures" {
+    const op = ImmaOperand{ .signed = true };
+    const u = ImmaOperand{ .signed = false };
+    const fixtures = [_]Inst{
+        imma(4, 4, 8, 12, .m16n8k32, op, op, false, .{}),
+        imma(4, 4, 8, 12, .m16n8k32, u, u, false, .{}),
+        hmma(4, 4, 8, 12, .m16n8k16, .f32, .{}),
+        hmmaBf16(4, 4, 8, 12, .{}),
+        ommaNvFp4(4, 4, 8, 12, 10, 11, .{}),
+        ommaMxFp4(4, 4, 8, 12, 10, 11, .{}),
+    };
+    for (fixtures, [_]u32{ 0x405c0c, 0x400c0c, 0x180c, 0x4180c, 0x43e0c, 0x83e0c }, 0..) |w, bits, i| {
+        try std.testing.expectEqual(([_]u32{ 0x04047237, 0x04047237, 0x0404723c, 0x0404723c, 0x0404747f, 0x0404747f })[i], w[0]);
+        try std.testing.expectEqual(if (i >= 4) @as(u32, 0x70b00a08) else 8, w[1]);
+        try std.testing.expectEqual(bits, w[2]);
+    }
 }

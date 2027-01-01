@@ -8,6 +8,7 @@
 const std = @import("std");
 
 pub const encode = @import("nvidia/encode.zig");
+pub const nvfp4 = @import("nvidia/nvfp4.zig");
 pub const isel = @import("nvidia/isel.zig");
 pub const schedule = @import("nvidia/schedule.zig");
 /// The sm_120 SASS disassembler (the strict inverse of `encode`): dumps a readable
