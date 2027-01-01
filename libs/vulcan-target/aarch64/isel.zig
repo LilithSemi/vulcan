@@ -169,7 +169,16 @@ fn laneKind(func: *const Function, vector_value: Value) ?LaneKind {
 /// through this same `laneKind` gate further down, so it is rejected there instead, not here).
 fn isByteVector(func: *const Function, value: Value) bool {
     const ty = func.types.type_kind(func.valueType(value));
-    return ty == .vector and ty.vector.len == 16 and func.types.type_kind(ty.vector.elem) == .int and func.types.type_kind(ty.vector.elem).int.bits == 8 and func.types.type_kind(ty.vector.elem).int.signedness == .unsigned;
+    return ty == .vector and ty.vector.len == 16 and func.types.type_kind(ty.vector.elem) == .int and func.types.type_kind(ty.vector.elem).int.bits == 8;
+}
+
+/// Whether the lanes of a vector value are signed integers, which picks `sshr` over `ushr`.
+fn signedLanes(func: *const Function, value: Value) bool {
+    const vec = func.types.type_kind(func.valueType(value)).vector;
+    return switch (func.types.type_kind(vec.elem)) {
+        .int => |i| i.signedness == .signed,
+        else => false,
+    };
 }
 
 fn hasNativeVectorLaneOp(func: *const Function, inst: ir.function.Inst) bool {
@@ -439,7 +448,7 @@ fn loopHasCall(func: *const Function, natural_loop: *const loops.Loop) bool {
     for (0..func.blockCount()) |bi| {
         if (!natural_loop.contains(bi)) continue;
         for (func.blockInsts(@fromBackingInt(@intCast(bi)))) |inst| switch (func.opcode(inst)) {
-            .call, .call_indirect => return true,
+            .call, .call_indirect => if (!isInlineCall(func, inst)) return true,
             else => {},
         };
     }
@@ -1044,10 +1053,14 @@ fn validInterleaveRun(func: *const Function, insts: []const ir.function.Inst, in
     return true;
 }
 
+fn isInlineCall(func: *const Function, inst: ir.function.Inst) bool {
+    return func.isLookup16(inst) or func.laneOp(inst) != null or func.dotLane(inst) != null;
+}
+
 fn isLeaf(func: *const Function) bool {
     for (0..func.blockCount()) |bi| {
         for (func.blockInsts(@fromBackingInt(@intCast(bi)))) |inst| {
-            if (func.opcode(inst) == .call or func.opcode(inst) == .call_indirect) return false;
+            if ((func.opcode(inst) == .call or func.opcode(inst) == .call_indirect) and !isInlineCall(func, inst)) return false;
         }
     }
     return true;
@@ -2057,7 +2070,16 @@ fn emitFromAllocation(allocator: std.mem.Allocator, func: *const Function, caps:
                     if (vectorShiftImmFold(func, a, result)) |f| {
                         const rl = try ctx.loadOp(allocator, &code, f.base, fp_spill_op[0]);
                         const rd = ctx.resultReg(result);
-                        try code.append(allocator, encode.shlVecI32Imm(rd, rl, @intCast(f.imm)));
+                        const signed = signedLanes(func, result);
+                        if (a.op == .shl) {
+                            try code.append(allocator, if (f.byte) encode.shlBytes(rd, rl, @intCast(f.imm)) else encode.shlVecI32Imm(rd, rl, @intCast(f.imm)));
+                        } else if (f.imm == 0) {
+                            if (rd != rl) try code.append(allocator, encode.movVec(rd, rl));
+                        } else if (f.byte) {
+                            try code.append(allocator, if (signed) encode.sshrBytes(rd, rl, @intCast(f.imm)) else encode.ushrBytes(rd, rl, @intCast(f.imm)));
+                        } else {
+                            try code.append(allocator, if (signed) encode.sshrWords(rd, rl, @intCast(f.imm)) else encode.ushrWords(rd, rl, @intCast(f.imm)));
+                        }
                         try storeResult(allocator, &code, ctx, result, rd);
                         continue;
                     }
@@ -2310,6 +2332,10 @@ fn emitFromAllocation(allocator: std.mem.Allocator, func: *const Function, caps:
                         const dk = func.types.type_kind(dv.elem);
                         if (sv.elem == dv.elem or (sk == .int and dk == .int and sk.int.bits == dk.int.bits)) {
                             if (rd != src) try code.append(allocator, encode.movVec(rd, src));
+                        } else if (sv.len == 4 and sk == .int and sk.int.bits == 32 and dk == .float and dk.float == .f32) {
+                            try code.append(allocator, if (sk.int.signedness == .signed) encode.scvtfVecI32(rd, src) else encode.ucvtfVecI32(rd, src));
+                        } else if (sv.len == 4 and sk == .float and sk.float == .f32 and dk == .int and dk.int.bits == 32) {
+                            try code.append(allocator, if (dk.int.signedness == .signed) encode.fcvtzsVecF32(rd, src) else encode.fcvtzuVecF32(rd, src));
                         } else if (sv.len == 4 and sk == .int and dk == .int and dk.int.bits == 32 and (sk.int.bits == 8 or sk.int.bits == 16)) {
                             const signed = sk.int.signedness == .signed;
                             try code.append(allocator, encode.extendVec(rd, src, sk.int.bits, signed));
@@ -2378,7 +2404,7 @@ fn emitFromAllocation(allocator: std.mem.Allocator, func: *const Function, caps:
                         // bits, byte-identical to the previous unconditional mov for those cases.
                         const src_bits = intBitsOf(func, cv.value);
                         const dst_bits = intBitsOf(func, result);
-                        if (dst_bits > src_bits and src_bits < 64 and !integerAlreadyZeroExtended(func, cv.value, 6)) {
+                        if (dst_bits > src_bits and src_bits < 64 and !integerAlreadyZeroExtended(func, cv.value, 6) and !signedLoadFillsWord(func, cv.value, dst_bits)) {
                             const imms: u6 = @intCast(src_bits - 1);
                             try code.append(allocator, if (isSignedInt(func, cv.value))
                                 encode.sbfm(rd, src, 0, imms)
@@ -2394,14 +2420,19 @@ fn emitFromAllocation(allocator: std.mem.Allocator, func: *const Function, caps:
                     try storeResult(allocator, &code, ctx, result, rd);
                 },
                 .unary => |u| if (isVector(func, func.instResult(inst).?)) {
-                    // Vectorized unary (a widened FS lane-op over <4 x f32>): NEON sqrt.
+                    // Vectorized unary (a widened FS lane-op over <4 x f32>): NEON sqrt. A
+                    // reinterpret between two vectors of one size keeps the bits in the register.
                     const result = func.instResult(inst).?;
                     const src = try ctx.loadOp(allocator, &code, u.value, fp_spill_op[0]);
                     const rd = ctx.resultReg(result);
-                    try code.append(allocator, switch (u.op) {
-                        .sqrt => encode.fsqrtVec(rd, src),
+                    switch (u.op) {
+                        .sqrt => try code.append(allocator, encode.fsqrtVec(rd, src)),
+                        .reinterpret => {
+                            if (!isVector(func, u.value) or typeSize(func, func.valueType(u.value)) != typeSize(func, func.valueType(result))) return error.Unsupported;
+                            if (rd != src) try code.append(allocator, encode.movVec(rd, src));
+                        },
                         else => return error.Unsupported,
-                    });
+                    }
                     try storeResult(allocator, &code, ctx, result, rd);
                 } else {
                     const result = func.instResult(inst).?;
@@ -2694,6 +2725,47 @@ fn emitFromAllocation(allocator: std.mem.Allocator, func: *const Function, caps:
                     try storeResult(allocator, &code, ctx, result, rd);
                 },
                 .call => |c| {
+                    if (func.dotLane(inst)) |lane| {
+                        const args = func.valueList(c.args);
+                        const acc = try ctx.loadOp(allocator, &code, args[0], fp_spill_op[0]);
+                        const a = try ctx.loadOp(allocator, &code, args[1], fp_spill_op[1]);
+                        const b = try ctx.loadOp(allocator, &code, args[2], fp_spill_res);
+                        const result = func.instResult(inst).?;
+                        const rd = ctx.resultReg(result);
+                        // Seed a scratch accumulator when the output aliases a source.
+                        const dst = if (rd != acc and (rd == a or rd == b)) fp_move else rd;
+                        if (dst != acc) try code.append(allocator, encode.movVec(dst, acc));
+                        try code.append(allocator, encode.sdotLane(dst, a, b, lane));
+                        if (dst != rd) try code.append(allocator, encode.movVec(rd, dst));
+                        try storeResult(allocator, &code, ctx, result, rd);
+                        continue;
+                    }
+                    if (func.laneOp(inst)) |op| {
+                        const args = func.valueList(c.args);
+                        const x = try ctx.loadOp(allocator, &code, args[0], fp_spill_op[0]);
+                        const y = if (args.len == 2) try ctx.loadOp(allocator, &code, args[1], fp_spill_op[1]) else x;
+                        const result = func.instResult(inst).?;
+                        const rd = ctx.resultReg(result);
+                        try code.append(allocator, switch (op) {
+                            .abs => encode.fabsVecF32(rd, x),
+                            .max => encode.fmaxnmVecF32(rd, x, y),
+                            .reduce_max => encode.fmaxnmvF32(rd, x),
+                            .round_away => encode.fcvtasVecI32(rd, x),
+                            .narrow => if (isByteVector(func, result)) encode.uzp1Bytes(rd, x, y) else encode.uzp1Halfwords(rd, x, y),
+                        });
+                        try storeResult(allocator, &code, ctx, result, rd);
+                        continue;
+                    }
+                    if (func.isLookup16(inst)) {
+                        const args = func.valueList(c.args);
+                        const table = try ctx.loadOp(allocator, &code, args[0], fp_spill_op[0]);
+                        const indices = try ctx.loadOp(allocator, &code, args[1], fp_spill_op[1]);
+                        const result = func.instResult(inst).?;
+                        const rd = ctx.resultReg(result);
+                        try code.append(allocator, encode.tblBytes(rd, table, indices));
+                        try storeResult(allocator, &code, ctx, result, rd);
+                        continue;
+                    }
                     try ctx.emitCallArgs(allocator, &code, func.valueList(c.args), c.sret, c.is_variadic, c.num_fixed);
                     try relocs.append(allocator, .{ .offset = code.items.len, .symbol = func.symbolName(c.symbol) });
                     try code.append(allocator, encode.bl(0));
@@ -3378,6 +3450,18 @@ const Ctx = struct {
             const rl = try self.loadOp(allocator, code, lhs, fp_spill_op[0]);
             const rr = try self.loadOp(allocator, code, rhs, fp_spill_op[1]);
             const rd = self.resultReg(result);
+            if (isByteVector(self.func, result)) {
+                try code.append(allocator, switch (op) {
+                    .add => encode.addVecI8(rd, rl, rr),
+                    .sub => encode.subVecI8(rd, rl, rr),
+                    .bit_and => encode.andVec(rd, rl, rr),
+                    .bit_or => encode.orrVec(rd, rl, rr),
+                    .bit_xor => encode.eorVec(rd, rl, rr),
+                    else => return error.Unsupported,
+                });
+                try storeResult(allocator, code, self, result, rd);
+                return;
+            }
             try code.append(allocator, switch (laneKind(self.func, result) orelse return error.Unsupported) {
                 .f32 => switch (op) {
                     .add => encode.faddVec(rd, rl, rr),
@@ -4304,7 +4388,7 @@ fn linearize(allocator: std.mem.Allocator, func: *const Function, fold: *const a
                 def_block[@backingInt(r)] = @intCast(bi);
             }
             switch (func.opcode(inst)) {
-                .call, .call_indirect => try call_positions.append(allocator, pos),
+                .call, .call_indirect => if (!isInlineCall(func, inst)) try call_positions.append(allocator, pos),
                 else => {},
             }
             pos += 1;
@@ -4670,6 +4754,16 @@ fn loadAlreadyExtended(func: *const Function, value: Value) bool {
     };
 }
 
+/// A signed byte or halfword load (`ldrsb`/`ldrsh` into a W register) already holds the value
+/// sign extended to 32 bits, so widening it to at most 32 bits needs no extend instruction.
+fn signedLoadFillsWord(func: *const Function, value: Value, dst_bits: u16) bool {
+    if (dst_bits > 32) return false;
+    const inst = func.definingInst(value) orelse return false;
+    if (func.opcode(inst) != .load) return false;
+    const kind = func.types.type_kind(func.valueType(value));
+    return kind == .int and kind.int.signedness == .signed and (kind.int.bits == 8 or kind.int.bits == 16);
+}
+
 /// W-register arithmetic clears the upper half. Propagate that fact through block
 /// parameters only when every incoming edge proves it; bounded recursion makes
 /// cyclic forwarding and externally supplied parameters conservatively unknown.
@@ -4718,6 +4812,11 @@ fn aarch64CopySource(ctx: *const anyopaque, func: *const Function, v: Value) ?Va
     const inst = func.definingInst(v) orelse return null;
     const cv = switch (func.opcode(inst)) {
         .convert => |c| c,
+        .unary => |u| {
+            // A reinterpret between two vectors of one size keeps the bits in their register.
+            if (u.op != .reinterpret or !isVector(func, v) or !isVector(func, u.value)) return null;
+            return if (typeSize(func, func.valueType(v)) == typeSize(func, func.valueType(u.value))) u.value else null;
+        },
         else => return null,
     };
     const sc = regClass(func, cv.value);
@@ -4727,7 +4826,7 @@ fn aarch64CopySource(ctx: *const anyopaque, func: *const Function, v: Value) ?Va
         // also a copy when the unsigned load has already cleared the high bits.
         const src_bits = intBitsOf(func, cv.value);
         const dst_bits = intBitsOf(func, v);
-        if (dst_bits > src_bits and src_bits < 64 and !integerAlreadyZeroExtended(func, cv.value, 6)) return null;
+        if (dst_bits > src_bits and src_bits < 64 and !integerAlreadyZeroExtended(func, cv.value, 6) and !signedLoadFillsWord(func, cv.value, dst_bits)) return null;
         return cv.value;
     }
     if (sc == .fpr and dc == .fpr) {
@@ -4760,6 +4859,8 @@ fn aarch64DestructiveSource(ctx: *const anyopaque, func: *const Function, v: Val
     _ = ctx;
     const inst = func.definingInst(v) orelse return null;
     if (isVector(func, v)) {
+        // Indexed SDOT updates its accumulator in place when the input dies here.
+        if (func.dotLane(inst) != null) return func.valueList(func.opcode(inst).call.args)[0];
         const arith = switch (func.opcode(inst)) {
             .arith => |a| a,
             else => return null,
@@ -5932,6 +6033,15 @@ fn fusesIntoNextArith(func: *const Function, insts: []const ir.function.Inst, id
     if (mul.op != .mul) return false;
     const vector = isVector(func, mul.lhs);
     const integer_vector = vector and !isFloatVector(func, mul.lhs);
+    // Callers that depend on the rounded product can explicitly disable
+    // contraction without affecting exact integer multiply-add selection.
+    if ((vector and !integer_vector) or (!vector and regClass(func, mul.lhs) == .fpr)) {
+        var attrs = func.attributesOf(.func);
+        while (attrs.next()) |attr| switch (attr) {
+            .custom => |a| if (std.mem.eql(u8, a.namespace, "vulcan") and std.mem.eql(u8, a.key, "no_contract") and a.value == .flag) return false,
+            else => {},
+        };
+    }
     // Scalar integer contraction is exact wrapping arithmetic. Scalar half
     // floats retain their per-operation rounding; vector support is narrower.
     if (vector) {
@@ -6179,12 +6289,14 @@ fn shiftImmFold(func: *const Function, a: ir.function.Arith, result: Value) ?Shi
     };
 }
 
-const VectorShiftImmFold = struct { base: Value, splat: Value, scalar: Value, imm: i64 };
+const VectorShiftImmFold = struct { base: Value, splat: Value, scalar: Value, imm: i64, byte: bool };
 
-/// A vector left shift whose count is a splatted i32 constant encodable by NEON `shl #imm`.
+/// A vector shift whose count is a splatted constant below the lane width, so NEON `shl`, `ushr`
+/// or `sshr` with an immediate does it. The lanes are four i32 or sixteen bytes.
 fn vectorShiftImmFold(func: *const Function, a: ir.function.Arith, result: Value) ?VectorShiftImmFold {
-    if (a.op != .shl or !isVector(func, result)) return null;
-    if (laneKind(func, result) != .i32) return null;
+    if ((a.op != .shl and a.op != .shr) or !isVector(func, result)) return null;
+    const byte = isByteVector(func, result);
+    if (!byte and laneKind(func, result) != .i32) return null;
     const splat_inst = func.definingInst(a.rhs) orelse return null;
     const splat = switch (func.opcode(splat_inst)) {
         .splat => |value| value,
@@ -6195,8 +6307,8 @@ fn vectorShiftImmFold(func: *const Function, a: ir.function.Arith, result: Value
         .iconst => |value| value,
         else => return null,
     };
-    if (imm < 0 or imm >= 32) return null;
-    return .{ .base = a.lhs, .splat = a.rhs, .scalar = splat.scalar, .imm = imm };
+    if (imm < 0 or imm >= (if (byte) @as(i64, 8) else 32)) return null;
+    return .{ .base = a.lhs, .splat = a.rhs, .scalar = splat.scalar, .imm = imm, .byte = byte };
 }
 
 fn foldsAsVectorShiftImmSplat(func: *const Function, value: Value) bool {

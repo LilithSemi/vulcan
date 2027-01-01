@@ -196,6 +196,38 @@ pub fn eorVec(rd: Reg, rn: Reg, rm: Reg) u32 {
     return 0x6E201C00 | (n(rm) << 16) | (n(rn) << 5) | n(rd);
 }
 
+/// `add vd.16b, vn.16b, vm.16b`: wrapping add of sixteen byte lanes.
+pub fn addVecI8(rd: Reg, rn: Reg, rm: Reg) u32 {
+    return 0x4E208400 | (n(rm) << 16) | (n(rn) << 5) | n(rd);
+}
+
+/// `sshr vd.16b, vn.16b, #shift`: arithmetic right shift of every byte lane by 1 to 8.
+pub fn sshrBytes(rd: Reg, rn: Reg, bits: u4) u32 {
+    std.debug.assert(bits >= 1 and bits <= 8);
+    return 0x4F000400 | ((@as(u32, 16) - bits) << 16) | (n(rn) << 5) | n(rd);
+}
+
+/// `sshr vd.4s, vn.4s, #shift`: arithmetic right shift of every i32 lane by 1 to 32.
+pub fn sshrWords(rd: Reg, rn: Reg, bits: u6) u32 {
+    std.debug.assert(bits >= 1 and bits <= 32);
+    return 0x4F000400 | ((@as(u32, 64) - bits) << 16) | (n(rn) << 5) | n(rd);
+}
+
+/// `ucvtf vd.4s, vn.4s`: unsigned i32 lanes to f32 lanes.
+pub fn ucvtfVecI32(rd: Reg, rn: Reg) u32 {
+    return 0x6E21D800 | (n(rn) << 5) | n(rd);
+}
+
+/// `fcvtzs vd.4s, vn.4s`: f32 lanes to signed i32 lanes, rounding toward zero.
+pub fn fcvtzsVecF32(rd: Reg, rn: Reg) u32 {
+    return 0x4EA1B800 | (n(rn) << 5) | n(rd);
+}
+
+/// `fcvtzu vd.4s, vn.4s`: f32 lanes to unsigned i32 lanes, rounding toward zero.
+pub fn fcvtzuVecF32(rd: Reg, rn: Reg) u32 {
+    return 0x6EA1B800 | (n(rn) << 5) | n(rd);
+}
+
 /// `ext Vd.16B, Vn.16B, Vm.16B, #index`: concatenate `Vn:Vm` and select sixteen bytes starting
 /// at `index`. The horizontal XOR reduction uses offsets 8 and 4 to fold four i32 lanes in half.
 pub fn extVec(rd: Reg, rn: Reg, rm: Reg, index: u4) u32 {
@@ -565,7 +597,13 @@ pub fn ldrOff(rt: Reg, rn: Reg, off: u15) u32 {
 /// (0b00000), imm12 = 0 (no offset): bits [31:22]=0b1111100110, [21:10]=imm12,
 /// [9:5]=Rn, [4:0]=Rt(=prfop).
 pub fn prfm(rn: Reg) u32 {
-    return 0xF9800000 | (n(rn) << 5);
+    return prfmOff(rn, 0);
+}
+
+/// PRFM PLDL1KEEP with an unsigned byte displacement scaled by eight.
+pub fn prfmOff(rn: Reg, off: u15) u32 {
+    std.debug.assert(off % 8 == 0);
+    return 0xF9800000 | ((@as(u32, off) >> 3) << 10) | (n(rn) << 5);
 }
 
 /// `add xd, xn, #imm12` (64-bit add immediate). With `xn`/`xd` = `.zr` the base
@@ -1384,6 +1422,8 @@ test "prfm encoding" {
     try std.testing.expectEqual(@as(u32, 0xF9800000), prfm(.x0));
     // prfm pldl1keep, [x5]  ->  0xF9800000 | (5 << 5) = 0xF98000A0
     try std.testing.expectEqual(@as(u32, 0xF98000A0), prfm(.x5));
+    try std.testing.expectEqual(@as(u32, 0xF98300A0), prfmOff(.x5, 1536));
+    try std.testing.expectEqual(@as(u32, 0xF9BFFC00), prfmOff(.x0, 32760));
 }
 
 test "B.cond conditional-branch encoding" {
@@ -1673,6 +1713,42 @@ test "integer vector arithmetic encoders match the disassembler" {
     }
 }
 
+fn vreg(index: u5) Reg {
+    return @fromBackingInt(@intCast(index));
+}
+
+// Each word below comes from assembling the quoted text with GNU as and reading it back with
+// objdump -d, so the encoders are checked against a second implementation.
+test "byte lane and shift-immediate encoders match GNU as" {
+    const cases = .{
+        .{ addVecI8(vreg(0), vreg(1), vreg(2)), 0x4e228420, "add v0.16b, v1.16b, v2.16b" },
+        .{ subVecI8(vreg(3), vreg(4), vreg(5)), 0x6e258483, "sub v3.16b, v4.16b, v5.16b" },
+        .{ andVec(vreg(6), vreg(7), vreg(8)), 0x4e281ce6, "and v6.16b, v7.16b, v8.16b" },
+        .{ orrVec(vreg(9), vreg(10), vreg(11)), 0x4eab1d49, "orr v9.16b, v10.16b, v11.16b" },
+        .{ eorVec(vreg(12), vreg(13), vreg(14)), 0x6e2e1dac, "eor v12.16b, v13.16b, v14.16b" },
+        .{ shlBytes(vreg(15), vreg(16), 0), 0x4f08560f, "shl v15.16b, v16.16b, #0" },
+        .{ shlBytes(vreg(17), vreg(18), 3), 0x4f0b5651, "shl v17.16b, v18.16b, #3" },
+        .{ shlBytes(vreg(19), vreg(20), 7), 0x4f0f5693, "shl v19.16b, v20.16b, #7" },
+        .{ ushrBytes(vreg(21), vreg(22), 1), 0x6f0f06d5, "ushr v21.16b, v22.16b, #1" },
+        .{ ushrBytes(vreg(23), vreg(24), 4), 0x6f0c0717, "ushr v23.16b, v24.16b, #4" },
+        .{ ushrBytes(vreg(25), vreg(26), 8), 0x6f080759, "ushr v25.16b, v26.16b, #8" },
+        .{ sshrBytes(vreg(27), vreg(28), 1), 0x4f0f079b, "sshr v27.16b, v28.16b, #1" },
+        .{ sshrBytes(vreg(29), vreg(30), 5), 0x4f0b07dd, "sshr v29.16b, v30.16b, #5" },
+        .{ sshrBytes(vreg(31), vreg(0), 8), 0x4f08041f, "sshr v31.16b, v0.16b, #8" },
+        .{ ushrWords(vreg(1), vreg(2), 1), 0x6f3f0441, "ushr v1.4s, v2.4s, #1" },
+        .{ ushrWords(vreg(3), vreg(4), 16), 0x6f300483, "ushr v3.4s, v4.4s, #16" },
+        .{ ushrWords(vreg(5), vreg(6), 32), 0x6f2004c5, "ushr v5.4s, v6.4s, #32" },
+        .{ sshrWords(vreg(7), vreg(8), 1), 0x4f3f0507, "sshr v7.4s, v8.4s, #1" },
+        .{ sshrWords(vreg(9), vreg(10), 17), 0x4f2f0549, "sshr v9.4s, v10.4s, #17" },
+        .{ sshrWords(vreg(11), vreg(12), 32), 0x4f20058b, "sshr v11.4s, v12.4s, #32" },
+        .{ scvtfVecI32(vreg(13), vreg(14)), 0x4e21d9cd, "scvtf v13.4s, v14.4s" },
+        .{ ucvtfVecI32(vreg(15), vreg(16)), 0x6e21da0f, "ucvtf v15.4s, v16.4s" },
+        .{ fcvtzsVecF32(vreg(17), vreg(18)), 0x4ea1ba51, "fcvtzs v17.4s, v18.4s" },
+        .{ fcvtzuVecF32(vreg(19), vreg(20)), 0x6ea1ba93, "fcvtzu v19.4s, v20.4s" },
+    };
+    inline for (cases) |case| try std.testing.expectEqual(@as(u32, case[1]), case[0]);
+}
+
 test "four-way interleaved vector memory encoders match the disassembler" {
     const disasm = @import("disasm.zig");
     const a = std.testing.allocator;
@@ -1801,4 +1877,128 @@ test "byte comparison broadcast and reduction encodings" {
 test "andImm rejects a value with no bitmask encoding" {
     try std.testing.expectEqual(@as(?u32, null), andImm(.x0, .x1, 5, false));
     try std.testing.expectEqual(@as(?u32, null), andImm(.x0, .x1, 5, true));
+}
+
+/// SDOT Vd.4S, Vn.16B, Vm.4B[index].
+pub fn sdotLane(rd: Reg, rn: Reg, rm: Reg, index: u2) u32 {
+    return 0x4f80e000 | (n(rm) << 16) | (n(rn) << 5) | n(rd) |
+        (@as(u32, index & 1) << 21) | (@as(u32, index >> 1) << 11);
+}
+
+pub fn shlBytes(rd: Reg, rn: Reg, bits: u3) u32 {
+    return 0x4f085400 | (@as(u32, bits) << 16) | (n(rn) << 5) | n(rd);
+}
+
+pub fn ushrBytes(rd: Reg, rn: Reg, bits: u4) u32 {
+    std.debug.assert(bits >= 1 and bits <= 8);
+    return 0x6f000400 | ((16 - @as(u32, bits)) << 16) | (n(rn) << 5) | n(rd);
+}
+
+pub fn ushrWords(rd: Reg, rn: Reg, bits: u6) u32 {
+    std.debug.assert(bits >= 1 and bits <= 32);
+    return 0x6f000400 | ((64 - @as(u32, bits)) << 16) | (n(rn) << 5) | n(rd);
+}
+
+pub fn fcvtlHalf(rd: Reg, rn: Reg) u32 {
+    return 0x0e217800 | (n(rn) << 5) | n(rd);
+}
+
+pub fn scvtfVecI32(rd: Reg, rn: Reg) u32 {
+    return 0x4e21d800 | (n(rn) << 5) | n(rd);
+}
+
+pub fn scvtfFixedI32(rd: Reg, rn: Reg, fractional_bits: u6) u32 {
+    std.debug.assert(fractional_bits >= 1 and fractional_bits <= 32);
+    return 0x4f00e400 | ((64 - @as(u32, fractional_bits)) << 16) | (n(rn) << 5) | n(rd);
+}
+
+test "byte shift and fixed point vector conversion" {
+    try std.testing.expectEqual(@as(u32, 0x4f0c5619), shlBytes(.x25, .x16, 4));
+    try std.testing.expectEqual(@as(u32, 0x4f3de694), scvtfFixedI32(.x20, .x20, 3));
+}
+
+pub fn tblBytes(rd: Reg, table: Reg, indices: Reg) u32 {
+    return 0x4e000000 | (n(indices) << 16) | (n(table) << 5) | n(rd);
+}
+
+pub fn addpVecI32(rd: Reg, rn: Reg, rm: Reg) u32 {
+    return 0x4ea0bc00 | (n(rm) << 16) | (n(rn) << 5) | n(rd);
+}
+
+pub fn extendHighVec(rd: Reg, rn: Reg, from_bits: u16, signed: bool) u32 {
+    return extendVec(rd, rn, from_bits, signed) | (1 << 30);
+}
+
+pub fn subVecI8(rd: Reg, rn: Reg, rm: Reg) u32 {
+    return 0x6E208400 | (n(rm) << 16) | (n(rn) << 5) | n(rd);
+}
+
+/// FMUL Vd.4S, Vn.4S, Vm.S[index].
+pub fn fmulLaneF32(rd: Reg, rn: Reg, rm: Reg, index: u2) u32 {
+    return 0x4f809000 | (n(rm) << 16) | (n(rn) << 5) | n(rd) |
+        (@as(u32, index & 1) << 21) | (@as(u32, index >> 1) << 11);
+}
+
+/// LD1R {Vt.4S}, [Xn], #4.
+pub fn ld1rPostWord(rt: Reg, rn: Reg) u32 {
+    return 0x4ddfc800 | (n(rn) << 5) | n(rt);
+}
+
+/// LD1 {Vt.H}[lane], [Xn], #2.
+pub fn ld1PostHalfLane(rt: Reg, rn: Reg, lane: u3) u32 {
+    return 0x0ddf4000 | (@as(u32, lane >> 2) << 30) |
+        (@as(u32, lane & 3) << 11) | (n(rn) << 5) | n(rt);
+}
+
+test "post-index halfword lane load" {
+    try std.testing.expectEqual(@as(u32, 0x0ddf40b1), ld1PostHalfLane(.x17, .x5, 0));
+    try std.testing.expectEqual(@as(u32, 0x0ddf5911), ld1PostHalfLane(.x17, .x8, 3));
+    try std.testing.expectEqual(@as(u32, 0x4ddf5800), ld1PostHalfLane(.x0, .x0, 7));
+}
+
+test "indexed single precision multiply and post-index word broadcast" {
+    try std.testing.expectEqual(@as(u32, 0x4f9792d6), fmulLaneF32(.x22, .x22, .x23, 0));
+    try std.testing.expectEqual(@as(u32, 0x4fbb9adb), fmulLaneF32(.x27, .x22, .x27, 3));
+    try std.testing.expectEqual(@as(u32, 0x4ddfc878), ld1rPostWord(.x24, .x3));
+    try std.testing.expectEqual(@as(u32, 0x4ddfc97c), ld1rPostWord(.x28, .x11));
+}
+
+/// FABS Vd.4S, Vn.4S
+pub fn fabsVecF32(rd: Reg, rn: Reg) u32 {
+    return 0x4ea0f800 | (n(rn) << 5) | n(rd);
+}
+
+/// FMAXNM Vd.4S, Vn.4S, Vm.4S
+pub fn fmaxnmVecF32(rd: Reg, rn: Reg, rm: Reg) u32 {
+    return 0x4e20c400 | (n(rm) << 16) | (n(rn) << 5) | n(rd);
+}
+
+/// FMAXNMV Sd, Vn.4S
+pub fn fmaxnmvF32(rd: Reg, rn: Reg) u32 {
+    return 0x6e30c800 | (n(rn) << 5) | n(rd);
+}
+
+/// FCVTAS Vd.4S, Vn.4S rounds ties away from zero.
+pub fn fcvtasVecI32(rd: Reg, rn: Reg) u32 {
+    return 0x4e21c800 | (n(rn) << 5) | n(rd);
+}
+
+/// UZP1 Vd.8H, Vn.8H, Vm.8H
+pub fn uzp1Halfwords(rd: Reg, rn: Reg, rm: Reg) u32 {
+    return 0x4e401800 | (n(rm) << 16) | (n(rn) << 5) | n(rd);
+}
+
+/// UZP1 Vd.16B, Vn.16B, Vm.16B
+pub fn uzp1Bytes(rd: Reg, rn: Reg, rm: Reg) u32 {
+    return 0x4e001800 | (n(rm) << 16) | (n(rn) << 5) | n(rd);
+}
+
+test "NEON float reductions, rounding and narrowing" {
+    const expect = std.testing.expectEqual;
+    try expect(@as(u32, 0x4ea0f820), fabsVecF32(.x0, .x1));
+    try expect(@as(u32, 0x4e22c420), fmaxnmVecF32(.x0, .x1, .x2));
+    try expect(@as(u32, 0x6e30c820), fmaxnmvF32(.x0, .x1));
+    try expect(@as(u32, 0x4e21c820), fcvtasVecI32(.x0, .x1));
+    try expect(@as(u32, 0x4e421820), uzp1Halfwords(.x0, .x1, .x2));
+    try expect(@as(u32, 0x4e021820), uzp1Bytes(.x0, .x1, .x2));
 }

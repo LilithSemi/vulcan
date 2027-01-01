@@ -22,6 +22,7 @@ const tests = struct {
     pub const link_archive = @import("aarch64/tests/link_archive.zig");
     pub const link_script = @import("aarch64/tests/link_script.zig");
     pub const dynamic = @import("aarch64/tests/dynamic.zig");
+    pub const byte_lanes = @import("aarch64/tests/byte_lanes.zig");
 };
 
 test {

@@ -6228,3 +6228,21 @@ test "native: shifted add subtract immediates preserve width" {
         }
     };
 }
+
+test "fma: no_contract preserves a separately rounded product" {
+    if (builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var func = try buildFmaFunc(allocator, false, .add);
+    defer func.deinit();
+    try func.addAttr(.func, .{ .custom = .{ .namespace = "vulcan", .key = "no_contract", .value = .flag } });
+    const code = try isel.selectFunction(allocator, &func);
+    defer allocator.free(code);
+    var buf = try jit.CodeBuffer.map(std.mem.sliceAsBytes(code));
+    defer buf.deinit();
+    const a: f32 = @bitCast(@as(u32, 0xc40ac54c));
+    const b: f32 = @bitCast(@as(u32, 0x43a8f6ea));
+    const c: f32 = @bitCast(@as(u32, 0xc28c5708));
+    const got = callFma3(f32, &buf, a, b, c);
+    try std.testing.expectEqual(a * b + c, got);
+    try std.testing.expect(got != @mulAdd(f32, a, b, c));
+}

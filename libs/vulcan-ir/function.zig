@@ -1246,6 +1246,19 @@ pub const Function = struct {
         return self.appendInst(block, elem, .{ .reduce = .{ .vector = vector, .op = op } });
     }
 
+    /// Fold lanes from low to high, starting at seed. Unlike reduce, this
+    /// emits a dependency chain so floating-point addition keeps its order.
+    pub fn appendOrderedSum(self: *Function, block: Block, seed: Value, vector: Value) std.mem.Allocator.Error!Value {
+        const v = self.types.type_kind(self.valueType(vector)).vector;
+        std.debug.assert(self.valueType(seed) == v.elem);
+        var sum = seed;
+        for (0..v.len) |i| {
+            const lane = try self.appendInst(block, v.elem, .{ .extract = .{ .aggregate = vector, .index = @intCast(i) } });
+            sum = try self.appendInst(block, v.elem, .{ .arith = .{ .op = .add, .lhs = sum, .rhs = lane } });
+        }
+        return sum;
+    }
+
     /// Append a `splat`: broadcast `scalar` into every lane of a `vec_ty` vector, returning the
     /// vector value. `scalar`'s type must equal `vec_ty`'s element type; `verify` enforces it.
     pub fn appendSplat(self: *Function, block: Block, vec_ty: Type, scalar: Value) std.mem.Allocator.Error!Value {
@@ -1322,6 +1335,125 @@ pub const Function = struct {
     /// Append `lhs <op> imm`, returning the result value of type `ty`.
     pub fn appendArithImm(self: *Function, block: Block, ty: Type, op: BinOp, lhs: Value, imm: i64) std.mem.Allocator.Error!Value {
         return self.appendInst(block, ty, .{ .arith_imm = .{ .op = op, .lhs = lhs, .imm = imm } });
+    }
+
+    /// Accumulate four signed byte dot products. Each group of four bytes
+    /// in a uses the same group of four bytes selected from b.
+    pub fn appendDotLane(self: *Function, block: Block, acc: Value, a: Value, b: Value, lane: u2) std.mem.Allocator.Error!Value {
+        std.debug.assert(self.laneBits(acc) == 32 and self.laneBits(a) == 8 and self.laneBits(b) == 8);
+        return self.appendCall(block, self.valueType(acc), dot_lane_names[lane], &.{ acc, a, b });
+    }
+
+    const dot_lane_names = [_][]const u8{ "vulcan.sdot.0", "vulcan.sdot.1", "vulcan.sdot.2", "vulcan.sdot.3" };
+
+    pub fn dotLane(self: *const Function, inst: Inst) ?u2 {
+        const c = switch (self.opcode(inst)) {
+            .call => |c| c,
+            else => return null,
+        };
+        if (c.sret or c.is_variadic or c.ret_dest != null) return null;
+        const args = self.valueList(c.args);
+        if (args.len != 3) return null;
+        const result = self.instResult(inst) orelse return null;
+        const name = self.symbolName(c.symbol);
+        for (dot_lane_names, 0..) |symbol, i| {
+            if (!std.mem.eql(u8, name, symbol)) continue;
+            if (self.valueType(result) != self.valueType(args[0]) or self.laneBits(result) != 32 or
+                self.laneBits(args[1]) != 8 or self.laneBits(args[2]) != 8) return null;
+            return @intCast(i);
+        }
+        return null;
+    }
+
+    /// Portable 128-bit operations for finite f32 lanes. round_away converts
+    /// to signed i32 (inputs in range), narrow concatenates the low halves
+    /// of each signed integer lane from the first vector then the second.
+    pub const LaneOp = enum {
+        abs,
+        max,
+        reduce_max,
+        round_away,
+        narrow,
+        pub fn symbol(op: LaneOp) []const u8 {
+            return switch (op) {
+                inline else => |k| "vulcan.lanes." ++ @tagName(k),
+            };
+        }
+    };
+
+    fn laneBits(self: *const Function, v: Value) u16 {
+        const ty = self.types.type_kind(self.valueType(v));
+        if (ty != .vector) return 0;
+        const elem = self.types.type_kind(ty.vector.elem);
+        if (elem != .int or elem.int.signedness != .signed) return 0;
+        return switch (elem.int.bits) {
+            8, 16, 32 => |bits| if (ty.vector.len == 128 / bits) @intCast(bits) else 0,
+            else => 0,
+        };
+    }
+
+    pub fn laneOp(self: *const Function, inst: Inst) ?LaneOp {
+        const c = switch (self.opcode(inst)) {
+            .call => |c| c,
+            else => return null,
+        };
+        if (c.sret or c.is_variadic or c.ret_dest != null) return null;
+        const name = self.symbolName(c.symbol);
+        const op: LaneOp = inline for (std.meta.tags(LaneOp)) |k| {
+            if (std.mem.eql(u8, name, k.symbol())) break k;
+        } else return null;
+        const args = self.valueList(c.args);
+        const result = self.instResult(inst) orelse return null;
+        const binary = op == .max or op == .narrow;
+        if (args.len != @as(usize, if (binary) 2 else 1)) return null;
+        const src = self.valueType(args[0]);
+        if (binary and self.valueType(args[1]) != src) return null;
+        const dst = self.valueType(result);
+        if (op == .narrow) {
+            const bits = self.laneBits(args[0]);
+            return if (bits >= 16 and self.laneBits(result) * 2 == bits) op else null;
+        }
+        const ty = self.types.type_kind(src);
+        if (ty != .vector or ty.vector.len != 4) return null;
+        const elem = self.types.type_kind(ty.vector.elem);
+        if (elem != .float or elem.float != .f32) return null;
+        return if (switch (op) {
+            .abs, .max => dst == src,
+            .reduce_max => dst == ty.vector.elem,
+            .round_away => self.laneBits(result) == 32,
+            .narrow => unreachable,
+        }) op else null;
+    }
+
+    pub fn appendLaneOp(self: *Function, block: Block, ty: Type, op: LaneOp, args: []const Value) std.mem.Allocator.Error!Value {
+        const result = try self.appendCall(block, ty, op.symbol(), args);
+        std.debug.assert(self.laneOp(self.blockInsts(block)[self.blockInsts(block).len - 1]) == op);
+        return result;
+    }
+
+    /// Select bytes from a 16-byte vector. Indices are unsigned bytes.
+    /// Indices outside 0..15 produce zero. Preserve the table element type.
+    pub fn appendLookup16(self: *Function, block: Block, table: Value, indices: Value) std.mem.Allocator.Error!Value {
+        std.debug.assert(self.isByte16(table) and self.isByte16(indices));
+        return self.appendCall(block, self.valueType(table), lookup16_symbol, &.{ table, indices });
+    }
+
+    pub const lookup16_symbol = "vulcan.lookup16";
+    fn isByte16(self: *const Function, v: Value) bool {
+        const ty = self.types.type_kind(self.valueType(v));
+        if (ty != .vector or ty.vector.len != 16) return false;
+        const elem = self.types.type_kind(ty.vector.elem);
+        return elem == .int and elem.int.bits == 8;
+    }
+    pub fn isLookup16(self: *const Function, inst: Inst) bool {
+        const c = switch (self.opcode(inst)) {
+            .call => |c| c,
+            else => return false,
+        };
+        if (!std.mem.eql(u8, self.symbolName(c.symbol), lookup16_symbol) or c.is_variadic or c.sret or c.ret_dest != null) return false;
+        const args = self.valueList(c.args);
+        const result = self.instResult(inst) orelse return false;
+        return args.len == 2 and self.isByte16(args[0]) and self.isByte16(args[1]) and self.valueType(result) == self.valueType(args[0]);
     }
 
     /// Append a call to `name` with `args`, returning the result value of type `ty`.
@@ -3770,4 +3902,29 @@ test "clone preserves handles for a function holding two pointer address spaces"
     try std.testing.expectEqual(@as(u32, 0), copy.num_fixed_params);
     try std.testing.expect(!copy.sret);
     try std.testing.expect(!copy.is_local);
+}
+
+test "ordered sum threads the seed through successive vector lanes" {
+    var f = Function.init(std.testing.allocator);
+    defer f.deinit();
+    const scalar = try f.types.intern(.{ .float = .f32 });
+    const vec = try f.types.intern(.{ .vector = .{ .elem = scalar, .len = 4 } });
+    const block = try f.appendBlock();
+    const seed = try f.appendBlockParam(block, scalar);
+    const x = try f.appendBlockParam(block, vec);
+    const sum = try f.appendOrderedSum(block, seed, x);
+    const ops = f.blockInsts(block);
+    try std.testing.expectEqual(8, ops.len);
+    var acc = seed;
+    for (0..4) |i| {
+        const lane = f.opcode(ops[2 * i]).extract;
+        try std.testing.expectEqual(x, lane.aggregate);
+        try std.testing.expectEqual(i, lane.index);
+        const add = f.opcode(ops[2 * i + 1]).arith;
+        try std.testing.expectEqual(BinOp.add, add.op);
+        try std.testing.expectEqual(acc, add.lhs);
+        try std.testing.expectEqual(f.instResult(ops[2 * i]).?, add.rhs);
+        acc = f.instResult(ops[2 * i + 1]).?;
+    }
+    try std.testing.expectEqual(acc, sum);
 }
