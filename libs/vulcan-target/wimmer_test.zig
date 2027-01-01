@@ -622,6 +622,31 @@ test "intervals: a reachable def used only in an unreachable block degrades to a
     try std.testing.expectEqual(iv.ranges[0].from + 1, iv.ranges[0].to);
 }
 
+test "intervals: a dominating block can be stored after the use block" {
+    const allocator = std.testing.allocator;
+    var func = Function.init(allocator);
+    defer func.deinit();
+    const t = try func.types.intern(i32k);
+    const entry = try func.appendBlock();
+    const use = try func.appendBlock();
+    const producer = try func.appendBlock();
+    try func.setJump(entry, producer, &.{});
+    const v = try func.appendInst(producer, t, .{ .iconst = 5 });
+    try func.setJump(producer, use, &.{});
+    func.setTerminator(use, .{ .ret = ir.function.Ret.one(v) });
+    var desc = try aarch64.aarch64RegDescription(allocator, &func);
+    defer desc.deinit(allocator);
+    const intervals = try wimmer.buildIntervals(allocator, &func, &desc);
+    defer wimmer.freeIntervals(allocator, intervals);
+    const iv = findValueInterval(intervals, v) orelse return error.MissingInterval;
+    try std.testing.expectEqual(1, iv.uses.len);
+    try std.testing.expect(iv.covers(iv.uses[0].pos));
+    try std.testing.expect(!iv.covers(4)); // producer entry, before the definition
+    try std.testing.expect(iv.covers(5));
+    var allocation = try wimmer.allocate(allocator, &func, &desc);
+    defer allocation.deinit(allocator);
+}
+
 test "intervals: a loop-carried value stays live across the whole loop body" {
     const allocator = std.testing.allocator;
     var func = Function.init(allocator);
