@@ -341,7 +341,7 @@ fn computeConvergence(allocator: std.mem.Allocator, func: *const Function, uni: 
     // instructions inside live barriers, causing an illegal-instruction-
     // encoding warp fault. Ties cannot occur in a reducible CFG's
     // post-dominator tree.
-    var depth: u4 = 0;
+    var count: usize = 0;
     for (0..n) |bi| {
         if (divergentIf(func, uni, bi) == null) continue;
         const row = pdom[bi * word_count ..][0..word_count];
@@ -360,12 +360,23 @@ fn computeConvergence(allocator: std.mem.Allocator, func: *const Function, uni: 
             }
         }
         if (best) |m| {
-            // Assign a barrier register. Cycle through B0..B15 by the count of
-            // ifs seen. These regions are mostly sequential in the inlined leaf
-            // shaders. A distinct barrier for each region is always safe, more
-            // so than reuse.
-            bar_at_if[bi] = depth;
-            depth = (depth + 1) & 0xf;
+            // Cycle through B0..B15. After 16 ifs, do not take a barrier that a region
+            // around or inside this one holds.
+            var bar: u4 = @truncate(count);
+            if (count >= 16) {
+                var held: u16 = 0;
+                for (0..bi) |j| {
+                    const other = bar_at_if[j] orelse continue;
+                    const join = @backingInt(merge_of_if[j]);
+                    const inside = bi != join and try reachesFromSuccessors(allocator, func, j, bi, join, null);
+                    const around = j != m and try reachesFromSuccessors(allocator, func, bi, j, m, null);
+                    if (inside or around) held |= @as(u16, 1) << other;
+                }
+                if (held == std.math.maxInt(u16)) return error.Unsupported;
+                if (held >> bar & 1 != 0) bar = @intCast(@ctz(~held));
+            }
+            count += 1;
+            bar_at_if[bi] = bar;
             merge_of_if[bi] = @fromBackingInt(@intCast(m));
         }
     }
@@ -1273,7 +1284,7 @@ fn compileShaderOwned(allocator: std.mem.Allocator, func: *Function, stage: Stag
                         // refusal of a return value wider than one register: `memTypeOf`
                         // rejects a 64-bit scalar, which this store would otherwise truncate
                         // to its low half with no diagnostic.
-                        _ = try memTypeOf(func, r.values[0]);
+                        if (try memTypeOf(func, r.values[0]) == .b64) return error.Unsupported;
                         const src = gprOf(loc, r.values[0]);
                         try code.append(allocator, encode.stgU32(r_outptr, src, .{}));
                     },
@@ -3001,6 +3012,15 @@ fn isWidePtr(func: *const Function, v: Value) bool {
     };
 }
 
+/// True for a 64-bit integer or float. It owns one register, so it cannot keep its high half.
+fn isWideScalar(func: *const Function, v: Value) bool {
+    return switch (func.types.type_kind(func.valueType(v))) {
+        .int => |i| i.bits > 32,
+        .float => |f| f == .f64,
+        .bool, .ptr, .vector, .array, .slice, .@"struct" => false,
+    };
+}
+
 /// The memory access width for the value a load produces or a store consumes.
 ///
 /// The IR value type is the only thing that knows how many bytes the access moves, so an
@@ -4161,7 +4181,9 @@ fn lowerInst(allocator: std.mem.Allocator, func: *const Function, stage: Stage, 
             const result = func.instResult(inst).?;
             if (attrTag(func, result, "out_attr") != null or attrTag(func, result, "color_out") != null or attrTag(func, result, "frag_depth") != null) return;
             const rd = gprOf(loc.*, result);
-            try code.append(allocator, encode.movImm(rd, @truncate(@as(u64, @bitCast(c))), .{}));
+            const bits: u64 = @bitCast(c);
+            try code.append(allocator, encode.movImm(rd, @truncate(bits), .{}));
+            if (isWidePtr(func, result)) try code.append(allocator, encode.movImm(rd + 1, @truncate(bits >> 32), .{}));
         },
         .fconst => |val| {
             const rd = gprOf(loc.*, func.instResult(inst).?);
@@ -4186,7 +4208,8 @@ fn lowerInst(allocator: std.mem.Allocator, func: *const Function, stage: Stage, 
                 try code.append(allocator, try fmaInst(loc.*, fma, uniform, gprOf(loc.*, result), m));
                 return;
             }
-            if (isWidePtr(func, result) and a.op == .add) {
+            if (isWidePtr(func, result) and (a.op != .add or !isWidePtr(func, a.lhs))) return error.Unsupported;
+            if (isWidePtr(func, result)) {
                 // 64-bit pointer add: (dst:dst+1) = (base:base+1) + zext(offset).
                 //
                 // ONE IMAD.WIDE.U32 DOES ALL OF IT. The unsigned wide multiply-add
@@ -4422,6 +4445,7 @@ fn lowerInst(allocator: std.mem.Allocator, func: *const Function, stage: Stage, 
             // A constant-scale multiply that a fused multiply-add absorbed. The add reads
             // the same constant out of the FFMA or IMAD immediate field. See `FmaFold`.
             if (fma.isFolded(result)) return;
+            if (isWidePtr(func, result) and (a.op != .add or !isWidePtr(func, a.lhs))) return error.Unsupported;
             // A contracted add with a constant addend: `a * k1 + k2` on both sides, or
             // the mixed `a * b + k2`. One instruction here either way. See `collectHoist`
             // and `contractMixed`.
@@ -4438,7 +4462,7 @@ fn lowerInst(allocator: std.mem.Allocator, func: *const Function, stage: Stage, 
                 const pd = predOf(loc.*, result);
                 const pa = predOf(loc.*, a.lhs);
                 try code.append(allocator, encode.plop3(pd, pa, encode.PT, encode.LUT_XOR, .{}));
-            } else if (isWidePtr(func, result) and a.op == .add) {
+            } else if (isWidePtr(func, result)) {
                 // A 64-bit pointer plus a CONSTANT byte offset, the same carry chain the
                 // register form uses: (dst:dst+1) = (base:base+1) + zext(imm).
                 //
@@ -4470,6 +4494,8 @@ fn lowerInst(allocator: std.mem.Allocator, func: *const Function, stage: Stage, 
             }
         },
         .icmp => |cmp| {
+            // ISETP compares 32 bits.
+            if (isWidePtr(func, cmp.lhs)) return error.Unsupported;
             const result = func.instResult(inst).?;
             const folded = pred_fold.at.get(result);
             const pd = predOf(loc.*, if (folded) |f| f.dst else result);
@@ -4496,8 +4522,14 @@ fn lowerInst(allocator: std.mem.Allocator, func: *const Function, stage: Stage, 
             }
         },
         .select => |s| {
-            const rd = gprOf(loc.*, func.instResult(inst).?);
-            try code.append(allocator, encode.sel(rd, gprOf(loc.*, s.then), gprOf(loc.*, s.@"else"), predOf(loc.*, s.cond), .{}));
+            const result = func.instResult(inst).?;
+            if (isWideScalar(func, result)) return error.Unsupported;
+            const rd = gprOf(loc.*, result);
+            const a = gprOf(loc.*, s.then);
+            const b = gprOf(loc.*, s.@"else");
+            const pred = predOf(loc.*, s.cond);
+            try code.append(allocator, encode.sel(rd, a, b, pred, .{}));
+            if (isWidePtr(func, result)) try code.append(allocator, encode.sel(rd + 1, a + 1, b + 1, pred, .{}));
         },
         .convert => |cv| {
             const result = func.instResult(inst).?;
@@ -8101,6 +8133,184 @@ test "a 64-bit scalar access is REFUSED, not silently truncated" {
 
         try testing.expectError(error.Unsupported, compileKernel(allocator, &func, nvidia_abi));
     }
+}
+
+test "a select of a 64-bit pointer moves both halves of the address" {
+    const allocator = testing.allocator;
+    var func = Function.init(allocator);
+    defer func.deinit();
+    const i32_t = try func.types.intern(.{ .int = .{ .signedness = .signed, .bits = 32 } });
+    const bool_t = try func.types.intern(.bool);
+    const ptr_t = try func.types.ptrGlobal();
+    const b = try func.appendBlock();
+    const p = try func.appendBlockParam(b, ptr_t);
+    const q = try func.appendBlockParam(b, ptr_t);
+    const n = try func.appendBlockParam(b, i32_t);
+    const c = try func.appendInst(b, bool_t, .{ .icmp = .{ .op = .gt, .lhs = n, .rhs = n } });
+    const picked = try func.appendInst(b, ptr_t, .{ .select = .{ .cond = c, .then = p, .@"else" = q } });
+    try func.appendStore(b, n, picked);
+    func.setTerminator(b, .{ .ret = ir.function.Ret.none() });
+
+    var kernel = try compileKernel(allocator, &func, nvidia_abi);
+    defer kernel.deinit(allocator);
+
+    try testing.expectEqual(@as(usize, 2), countOp(kernel.code, 0x207));
+    const lo = findOp(kernel.code, 0x207).?;
+    const hi = lo + 1;
+    try testing.expectEqual(@as(u32, 0x207), opAt(kernel.code, hi));
+    for ([_]usize{ 16, 24, 32 }) |field| {
+        const low: u8 = switch (field) {
+            16 => regAt(kernel.code, lo, 16),
+            24 => regAt(kernel.code, lo, 24),
+            else => regAt(kernel.code, lo, 32),
+        };
+        const high: u8 = switch (field) {
+            16 => regAt(kernel.code, hi, 16),
+            24 => regAt(kernel.code, hi, 24),
+            else => regAt(kernel.code, hi, 32),
+        };
+        try testing.expectEqual(low + 1, high);
+    }
+}
+
+test "a 64-bit pointer constant writes both halves of the pair" {
+    const allocator = testing.allocator;
+    var func = Function.init(allocator);
+    defer func.deinit();
+    const ptr_t = try func.types.ptrGlobal();
+    const b = try func.appendBlock();
+    const out = try func.appendBlockParam(b, ptr_t);
+    const address = try func.appendInst(b, ptr_t, .{ .iconst = 0x1234_5678_9abc_def0 });
+    try func.appendStore(b, address, out);
+    func.setTerminator(b, .{ .ret = ir.function.Ret.none() });
+
+    var kernel = try compileKernel(allocator, &func, nvidia_abi);
+    defer kernel.deinit(allocator);
+
+    const lo = try onlyOpWithImm(kernel.code, 0x802, 0x9abc_def0);
+    const hi = try onlyOpWithImm(kernel.code, 0x802, 0x1234_5678);
+    try testing.expectEqual(regAt(kernel.code, lo, 16) + 1, regAt(kernel.code, hi, 16));
+}
+
+test "a select of a 64-bit scalar is refused" {
+    const allocator = testing.allocator;
+    for ([_]ir.types.TypeKind{ .{ .int = .{ .signedness = .signed, .bits = 64 } }, .{ .float = .f64 } }) |kind| {
+        var func = Function.init(allocator);
+        defer func.deinit();
+        const wide_t = try func.types.intern(kind);
+        const bool_t = try func.types.intern(.bool);
+        const b = try func.appendBlock();
+        const x = try func.appendBlockParam(b, wide_t);
+        const y = try func.appendBlockParam(b, wide_t);
+        const n = try func.appendBlockParam(b, try func.types.intern(.{ .int = .{ .signedness = .signed, .bits = 32 } }));
+        const c = try func.appendInst(b, bool_t, .{ .icmp = .{ .op = .gt, .lhs = n, .rhs = n } });
+        _ = try func.appendInst(b, wide_t, .{ .select = .{ .cond = c, .then = x, .@"else" = y } });
+        func.setTerminator(b, .{ .ret = ir.function.Ret.none() });
+
+        try testing.expectError(error.Unsupported, compileKernel(allocator, &func, nvidia_abi));
+    }
+}
+
+test "64-bit pointer operations that would drop the high half are refused" {
+    const allocator = testing.allocator;
+    for ([_]enum { compare, sub, sub_imm, int_plus_pointer, ret }{ .compare, .sub, .sub_imm, .int_plus_pointer, .ret }) |case| {
+        var func = Function.init(allocator);
+        defer func.deinit();
+        const i32_t = try func.types.intern(.{ .int = .{ .signedness = .signed, .bits = 32 } });
+        const bool_t = try func.types.intern(.bool);
+        const ptr_t = try func.types.ptrGlobal();
+        const b = try func.appendBlock();
+        const p = try func.appendBlockParam(b, ptr_t);
+        const n = try func.appendBlockParam(b, i32_t);
+        var ret = ir.function.Ret.none();
+        switch (case) {
+            .compare => {
+                const q = try func.appendBlockParam(b, ptr_t);
+                const c = try func.appendInst(b, bool_t, .{ .icmp = .{ .op = .eq, .lhs = p, .rhs = q } });
+                try func.appendStore(b, try func.appendInst(b, i32_t, .{ .select = .{ .cond = c, .then = n, .@"else" = n } }), p);
+            },
+            .sub => try func.appendStore(b, n, try func.appendInst(b, ptr_t, .{ .arith = .{ .op = .sub, .lhs = p, .rhs = n } })),
+            .sub_imm => try func.appendStore(b, n, try func.appendArithImm(b, ptr_t, .sub, p, 4)),
+            .int_plus_pointer => try func.appendStore(b, n, try func.appendInst(b, ptr_t, .{ .arith = .{ .op = .add, .lhs = n, .rhs = p } })),
+            .ret => ret = ir.function.Ret.one(p),
+        }
+        func.setTerminator(b, .{ .ret = ret });
+
+        try testing.expectError(error.Unsupported, compileKernel(allocator, &func, nvidia_abi));
+    }
+}
+
+/// A kernel of `count` divergent ifs. Sequential ifs each join before the next one starts.
+/// Nested ifs each open inside the one before. `wrapped` puts all of them inside one more if.
+fn buildDivergentIfs(allocator: std.mem.Allocator, count: usize, nested: bool, wrapped: bool) !Function {
+    var func = Function.init(allocator);
+    errdefer func.deinit();
+    const t = try func.types.intern(.{ .int = .{ .signedness = .signed, .bits = 32 } });
+    const bool_t = try func.types.intern(.bool);
+    var block = try func.appendBlock();
+    const tid = try func.appendBlockParam(block, t);
+    try gpu.attrs.setBuiltin(&func, tid, .thread_id_x);
+    const n = try func.appendBlockParam(block, t);
+    const c = try func.appendInst(block, bool_t, .{ .icmp = .{ .op = .gt, .lhs = tid, .rhs = n } });
+    var exit = try func.appendBlock();
+    func.setTerminator(exit, .{ .ret = ir.function.Ret.none() });
+    if (wrapped) {
+        const inner = try func.appendBlock();
+        try func.appendIf(block, c, .{ .target = inner, .args = &.{} }, .{ .target = exit, .args = &.{} });
+        block = inner;
+    }
+    for (0..count) |_| {
+        const then = try func.appendBlock();
+        const join = try func.appendBlock();
+        try func.appendIf(block, c, .{ .target = then, .args = &.{} }, .{ .target = join, .args = &.{} });
+        if (nested) {
+            func.setTerminator(join, .{ .jump = .{ .target = exit, .args = try func.internValues(&.{}) } });
+            exit = join;
+            block = then;
+        } else {
+            func.setTerminator(then, .{ .jump = .{ .target = join, .args = try func.internValues(&.{}) } });
+            block = join;
+        }
+    }
+    func.setTerminator(block, .{ .jump = .{ .target = exit, .args = try func.internValues(&.{}) } });
+    return func;
+}
+
+test "convergence: more than 16 divergent ifs in sequence reuse the barriers" {
+    const allocator = testing.allocator;
+    var func = try buildDivergentIfs(allocator, 40, false, false);
+    defer func.deinit();
+    var kernel = try compileKernel(allocator, &func, nvidia_abi);
+    defer kernel.deinit(allocator);
+    try testing.expectEqual(@as(usize, 40), countOp(kernel.code, 0x945));
+    try testing.expectEqual(@as(usize, 40), countOp(kernel.code, 0x941));
+}
+
+test "convergence: a barrier that an outer region holds is not reused inside it" {
+    const allocator = testing.allocator;
+    var func = try buildDivergentIfs(allocator, 20, false, true);
+    defer func.deinit();
+    var kernel = try compileKernel(allocator, &func, nvidia_abi);
+    defer kernel.deinit(allocator);
+    try testing.expectEqual(@as(usize, 21), countOp(kernel.code, 0x945));
+    var outer: usize = 0;
+    for (0..kernel.code.len / 4) |i| {
+        if (opAt(kernel.code, i) == 0x945 and (kernel.code[i * 4] >> 16) & 0xf == 0) outer += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), outer);
+}
+
+test "convergence: 16 nested divergent ifs compile and 17 are refused" {
+    const allocator = testing.allocator;
+    var fits = try buildDivergentIfs(allocator, 16, true, false);
+    defer fits.deinit();
+    var kernel = try compileKernel(allocator, &fits, nvidia_abi);
+    defer kernel.deinit(allocator);
+    try testing.expectEqual(@as(usize, 16), countOp(kernel.code, 0x945));
+
+    var deep = try buildDivergentIfs(allocator, 17, true, false);
+    defer deep.deinit();
+    try testing.expectError(error.Unsupported, compileKernel(allocator, &deep, nvidia_abi));
 }
 
 test "a workgroup barrier lowers to BAR.SYNC and declares one control barrier" {
