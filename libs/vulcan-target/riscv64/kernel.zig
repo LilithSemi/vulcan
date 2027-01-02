@@ -133,6 +133,9 @@ const float_arg_regs = [_]encode.FReg{ .f10, .f11, .f12, .f13, .f14, .f15 };
 /// block address in `a0` and a valid stack pointer, once per hart.
 pub const Kernel = struct {
     code: []u32,
+    /// Words in front of the kernel prologue that end the program with the return value, see
+    /// `compileProgram`. Zero for a plain kernel.
+    stub_words: u32 = 0,
     /// How many words of `code` are the entry prologue. The kernel body starts after them.
     /// A test reads this to check the prologue alone.
     prologue_words: u32,
@@ -483,10 +486,42 @@ fn checkWorkgroupShape(func: *const Function) Error!void {
 /// calling convention, so the body's own `ret` returns to the caller of the kernel.
 pub fn compileKernel(allocator: std.mem.Allocator, func: *const Function, a: gpu.Abi) Error!Kernel {
     // The ET-SoC entry convention has one argument and no result register a runtime reads, so
-    // a kernel returns its answer through a pointer parameter. A value-returning kernel would
-    // need an implicit output pointer and an epilogue that stores through it, which this entry
-    // convention does not define.
+    // a kernel returns its answer through a pointer parameter. `compileProgram` is the form
+    // that returns a status value.
     if (returnsValue(func)) return error.Unsupported;
+    return compileBody(allocator, func, a);
+}
+
+/// The words that end a program: `a1 = a0`, `a2 = 0`, `a0 = 8`, `ecall`. The firmware takes
+/// `a0 = 8` as the return from the kernel and `a1` as its return value.
+const exit_words = [_]u32{
+    encode.addi(.x11, .x10, 0),
+    encode.addi(.x12, .x0, 0),
+    encode.addi(.x10, .x0, 8),
+    encode.ecall(),
+};
+
+/// Lower `func` to a program a launch command starts: the entry stub calls the kernel, then
+/// ends the hart with the value the kernel returned. A hart that returns a negative value is
+/// reported by the firmware as an error. The function returns one integer.
+pub fn compileProgram(allocator: std.mem.Allocator, func: *const Function, a: gpu.Abi) Error!Kernel {
+    if (!returnsValue(func)) return error.Unsupported;
+    var inner = try compileBody(allocator, func, a);
+    errdefer inner.deinit(allocator);
+    const stub_len = 1 + exit_words.len;
+    const words = try allocator.alloc(u32, stub_len + inner.code.len);
+    errdefer allocator.free(words);
+    words[0] = encode.jal(.x1, @intCast(stub_len * 4));
+    @memcpy(words[1..stub_len], &exit_words);
+    @memcpy(words[stub_len..], inner.code);
+    allocator.free(inner.code);
+    inner.code = words;
+    inner.stub_words = stub_len;
+    inner.prologue_words += stub_len;
+    return inner;
+}
+
+fn compileBody(allocator: std.mem.Allocator, func: *const Function, a: gpu.Abi) Error!Kernel {
     if (func.blockCount() == 0) return error.Unsupported;
     // The prologue walks the entry parameters positionally against the placed layout, so the
     // two must see the same list. `mem2reg` adds and removes block parameters on any block

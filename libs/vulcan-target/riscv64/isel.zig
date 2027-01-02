@@ -364,6 +364,18 @@ fn isRvvWidth(func: *const Function, ty: ir.types.Type) bool {
     };
 }
 
+/// Whether `ty` is a vector of eight 32 bit lanes, integer or float.
+fn isVpu32x8(func: *const Function, ty: ir.types.Type) bool {
+    return switch (func.types.type_kind(ty)) {
+        .vector => |v| v.len == 8 and switch (func.types.type_kind(v.elem)) {
+            .int => |i| i.bits == 32,
+            .float => |f| f == .f32,
+            else => false,
+        },
+        else => false,
+    };
+}
+
 fn isF32x4(func: *const Function, ty: ir.types.Type) bool {
     return switch (func.types.type_kind(ty)) {
         .vector => |v| v.len == 4 and func.types.type_kind(v.elem) == .float and func.types.type_kind(v.elem).float == .f32,
@@ -2031,6 +2043,15 @@ fn parallelMove(
 fn emitIntMove(allocator: std.mem.Allocator, code: *std.ArrayList(u32), dst: Reg, src: Reg) std.mem.Allocator.Error!void {
     try code.append(allocator, encode.addi(dst, src, 0));
 }
+
+/// A call to this name reads the cycle counter of the hart on the et-soc model.
+pub const et_cycle_counter = "et.hpmcounter3";
+/// A call to this name, with one integer argument, writes that argument to the prefetch CSR.
+/// Bits 63:62 are unused, bits 59:58 the cache level, bits 47:6 the address, bits 3:0 the line
+/// count. The stride register is set to zero.
+pub const et_prefetch = "et.prefetch_va";
+const et_csr_hpmcounter3: u12 = 0xC03;
+const et_csr_prefetch_va: u12 = 0x81F;
 
 /// Append `fmv.d dst, src`. A full 64-bit register copy: it relocates the exact bits (an f32 value's
 /// NaN-boxed low half included), so it correctly moves f32 and f64 values alike across an edge.
@@ -5929,6 +5950,17 @@ fn emitFrame(allocator: std.mem.Allocator, func: *const Function, caps: ModelCap
                     const result = func.instResult(inst).?;
                     const src_ty = func.valueType(u.value);
                     const dst_ty = func.valueType(result);
+                    if (vpu and u.op == .reinterpret and isVector(func, src_ty) and isVector(func, dst_ty)) {
+                        // An 8 lane vector of 32 bit lanes keeps the same bits in the same
+                        // register, so a reinterpret is a copy. `for.pi` with one source twice
+                        // is the packed move.
+                        if (!isVpu32x8(func, src_ty) or !isVpu32x8(func, dst_ty)) return error.Unsupported;
+                        const vs = try reloadVpuVector(allocator, &code, alloc, vpu_vspill_base, u.value, inst_pos, vpu_vec_op0);
+                        const vd = dstVpuVector(alloc, result, inst_pos, vpu_vec_work);
+                        try code.append(allocator, encode.for_pi(vd, vs, vs));
+                        try storeVpuVector(allocator, &code, alloc, vpu_vspill_base, result, inst_pos, vd);
+                        continue;
+                    }
                     if (isVector(func, src_ty) or isVector(func, dst_ty)) {
                         if (vpu or u.op == .reinterpret or !isF32x4(func, dst_ty)) return error.Unsupported;
                         const vs = try reloadVector(allocator, &code, alloc, vspill_base, u.value, inst_pos, vec_op0, spill_scratch1);
@@ -6614,9 +6646,18 @@ fn emitFrame(allocator: std.mem.Allocator, func: *const Function, caps: ModelCap
                     }
                     if (late_float) try emitFloatArgMoves(allocator, &code, alloc, moved_base, inst_pos, fspill0, float_moves.items);
 
-                    // jal ra, <callee>. The target is a relocation.
-                    try relocs.append(allocator, .{ .offset = code.items.len, .symbol = func.symbolName(c.symbol) });
-                    try code.append(allocator, encode.jal(.x1, 0));
+                    // On the et-soc model two callee names are instructions and not calls: the cycle
+                    // counter read and the cache line prefetch. The result is in a0 as for a call.
+                    if (caps.vpu and std.mem.eql(u8, func.symbolName(c.symbol), et_cycle_counter)) {
+                        try code.append(allocator, encode.csrrs(.x10, et_csr_hpmcounter3, .x0));
+                    } else if (caps.vpu and std.mem.eql(u8, func.symbolName(c.symbol), et_prefetch)) {
+                        try code.append(allocator, encode.addi(.x31, .x0, 0));
+                        try code.append(allocator, encode.csrw(et_csr_prefetch_va, .x10));
+                    } else {
+                        // jal ra, <callee>. The target is a relocation.
+                        try relocs.append(allocator, .{ .offset = code.items.len, .symbol = func.symbolName(c.symbol) });
+                        try code.append(allocator, encode.jal(.x1, 0));
+                    }
                     if (vector_state) try code.append(allocator, encode.vsetivli(.x0, 4, 0xD0));
                     if (stack_area != 0) try code.append(allocator, encode.addi(.x2, .x2, stack_area));
 
@@ -7876,6 +7917,15 @@ fn emitFrame(allocator: std.mem.Allocator, func: *const Function, caps: ModelCap
                 if (off < j_type_min or off > j_type_max) return error.Unsupported;
                 code.items[fx.index] = encode.jal(.x0, @intCast(off));
             },
+        }
+    }
+
+    // The ET-SoC-1 core has no double-precision unit, so an edge copy of a float register
+    // uses the single-precision move.
+    if (caps.vpu) {
+        for (code.items) |*word| {
+            const is_fmv_d = word.* & 0xFE00707F == 0x22000053 and (word.* >> 15 & 31) == (word.* >> 20 & 31);
+            if (is_fmv_d) word.* &= ~(@as(u32, 1) << 25);
         }
     }
 

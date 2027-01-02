@@ -378,6 +378,24 @@ pub fn build(b: *std.Build) void {
     const target_tests = b.addTest(.{ .root_module = vulcan_target });
     test_step.dependOn(&b.addRunArtifact(target_tests).step);
 
+    // Only the ET-SoC-1 tests: kernels that run on the sw-sysemu emulator.
+    const etsoc_tests = b.addTest(.{ .root_module = vulcan_target, .filters = &.{ "et-soc", "etsoc", "matmul_recog", "wimmer-vpu", "buildImage", "scratchpad address", "topology constants", "compileKernel", "prologue", "subgroup_size", "thread_id", "block_id", "grid_dim", "block_dim", "hartid", "subgroup index", "graphics builtin", "workgroup", "shared memory request", "value-returning", "parameter block", "kernel whose entry", "global_id" } });
+    b.step("test-etsoc", "Run the ET-SoC-1 emulator tests").dependOn(&b.addRunArtifact(etsoc_tests).step);
+
+    // Writes the ET-SoC-1 product kernel and its first cases: `zig build etsoc-package -- <dir>`.
+    const etsoc_package = b.addExecutable(.{ .name = "etsoc-product-package", .root_module = b.createModule(.{
+        .root_source_file = b.path("tools/etsoc_product_package.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "vulcan-ir", .module = vulcan_ir },
+            .{ .name = "vulcan-target", .module = vulcan_target },
+        },
+    }) });
+    const run_etsoc_package = b.addRunArtifact(etsoc_package);
+    run_etsoc_package.addPassthruArgs();
+    b.step("etsoc-package", "Write the ET-SoC-1 product kernel and cases: -- <dir>").dependOn(&run_etsoc_package.step);
+
     // The shared linker's own unit tests (std-only: ELF parsing + RVC-compression
     // primitives). Object-input link tests live in the riscv64 consumer tests.
     const link_tests = b.addTest(.{ .root_module = vulcan_link });

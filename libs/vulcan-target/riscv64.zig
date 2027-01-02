@@ -15,6 +15,8 @@ pub const object = @import("riscv64/object.zig");
 pub const jit = @import("riscv64/jit.zig");
 pub const compress = @import("riscv64/compress.zig");
 pub const kernel = @import("riscv64/kernel.zig");
+pub const et_product = @import("riscv64/et_product.zig");
+pub const etsoc_elf = @import("riscv64/etsoc_elf.zig");
 
 /// Enabled RISC-V ISA extensions for a codegen target. Codegen consults this to
 /// decide optional output transforms; today the only one wired is `c` (RVC), which
@@ -88,6 +90,7 @@ const tests = struct {
     pub const parallel_move = @import("riscv64/tests/parallel_move.zig");
     pub const fma_vector = @import("riscv64/tests/fma_vector.zig");
     pub const etsoc_sysemu = @import("riscv64/tests/etsoc_sysemu.zig");
+    pub const etsoc_product = @import("riscv64/tests/etsoc_product.zig");
     pub const float_spill = @import("riscv64/tests/float_spill.zig");
     pub const float_stack_args = @import("riscv64/tests/float_stack_args.zig");
     pub const float_edges = @import("riscv64/tests/float_edges.zig");
