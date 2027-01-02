@@ -4,6 +4,12 @@
     flake-parts.url = "github:hercules-ci/flake-parts";
     flakever.url = "github:numinit/flakever";
     treefmt-nix.url = "github:numtide/treefmt-nix";
+    etsoc = {
+      url = "git+https://git.lilithsemi.com/LilithSemi/etsoc.zig";
+      inputs.nixpkgs.follows = "nixpkgs";
+      inputs.treefmt-nix.follows = "treefmt-nix";
+      inputs.flakever.follows = "flakever";
+    };
   };
 
   outputs =
@@ -69,8 +75,7 @@
 
           overlayAttrs = {
             flakever = flakeverConfig;
-            erbium-hal = pkgs.callPackage ./pkgs/erbium-hal { };
-            etsoc-sysemu = pkgs.callPackage ./pkgs/etsoc-sysemu { };
+            inherit (inputs.etsoc.overlays.default pkgs pkgs) erbium-hal etsoc-sysemu;
             vulcan = pkgs.callPackage ./pkgs/vulcan { zig = pkgs.zig_0_17; };
           };
 

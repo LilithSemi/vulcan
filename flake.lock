@@ -1,5 +1,31 @@
 {
   "nodes": {
+    "etsoc": {
+      "inputs": {
+        "flakever": [
+          "flakever"
+        ],
+        "nixpkgs": [
+          "nixpkgs"
+        ],
+        "treefmt-nix": [
+          "treefmt-nix"
+        ]
+      },
+      "locked": {
+        "lastModified": 1798855038,
+        "narHash": "sha256-67JqVcfm1VeStFwZvSxGIKXUEpdWdLA8OO88tYNUMw4=",
+        "ref": "refs/heads/main",
+        "rev": "807629e5ffb18cab3ef2c88e210e78fff7297f9d",
+        "revCount": 2,
+        "type": "git",
+        "url": "https://git.lilithsemi.com/LilithSemi/etsoc.zig"
+      },
+      "original": {
+        "type": "git",
+        "url": "https://git.lilithsemi.com/LilithSemi/etsoc.zig"
+      }
+    },
     "flake-parts": {
       "inputs": {
         "nixpkgs-lib": "nixpkgs-lib"
@@ -81,6 +107,7 @@
     },
     "root": {
       "inputs": {
+        "etsoc": "etsoc",
         "flake-parts": "flake-parts",
         "flakever": "flakever",
         "nixpkgs": "nixpkgs",
